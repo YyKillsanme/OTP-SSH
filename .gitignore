@@ -1,0 +1,11 @@
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 敏感文件
+config.json
+xshell.otp
+
+# 临时文件
+*.tmp
+*.log

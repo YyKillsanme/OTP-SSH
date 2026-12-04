@@ -1,0 +1,2061 @@
+# -*- coding: utf-8 -*-
+"""
+RIS 堡垒机一键登录工具
+------------------------------------------------------------
+流程：算 TOTP -> 复制会话文件并注入登录脚本 -> 拉起 Xshell -> 脚本等待
+     "2nd Password:" 提示符 -> 回填验证码 -> 进入齐治交互终端
+
+设计要点：
+1. 原始会话文件只读，不修改；每次运行生成临时副本。
+2. 验证码不预先固定，由后台线程按 1 秒粒度刷新写入临时文件，
+   脚本在检测到提示符的瞬间读取，规避 30 秒时间窗过期。
+3. TOTP 种子用 Windows DPAPI 加密存储，绑定当前用户，拷贝到其它
+   账户或机器无法解密。
+"""
+
+import base64
+import ctypes
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+
+APP_NAME = "BastionLogin"
+# PyInstaller 打包后 __file__ 在临时解包目录，必须用 exe 所在目录定位配置与脚本
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(BASE_DIR, "config.json")
+SCRIPT_PATH = os.path.join(BASE_DIR, "xshell_otp.py")
+SCRIPT_VERSION = "v3.1"
+TMP_DIR = os.path.join(os.environ.get("TEMP", BASE_DIR), APP_NAME)
+CODE_FILE = os.path.join(TMP_DIR, "code.txt")
+PWD_FILE = os.path.join(TMP_DIR, "pwd.txt")
+USED_FILE = os.path.join(TMP_DIR, "used_code.txt")
+LOG_PATH = os.path.join(TMP_DIR, "app.log")
+
+DEFAULT_SESSION = os.path.join(
+    os.path.expanduser("~"),
+    "Documents", "NetSarang Computer", "8", "Xshell", "Sessions", "堡垒机.xsh",
+)
+DEFAULT_XSHELL = r"E:\Xshell\Xshell.exe"
+
+# 设置界面可选的算法；后三项非 TOTP 标准，仅供诊断反推结果还原
+ALGO_CHOICES = ["SHA1", "SHA256", "SHA512", "SHA224", "SHA384", "MD5"]
+
+# 齐治交互终端的二次认证提示符（取自《RIS 堡垒机使用说明》第 4 页终端截图）
+PROMPT_2ND = "2nd Password:"
+
+DEFAULT_CFG = {
+    "secret_enc": "",
+    "secret_portable": "",
+    "digits": 6,
+    "period": 30,
+    "algo": "SHA1",
+    "time_offset": 0,
+    "auto_ntp": True,
+    "session": DEFAULT_SESSION,
+    "xshell": DEFAULT_XSHELL,
+    "username": "",
+    "password_enc": "",
+    "web_password_enc": "",
+    "web_browser": "auto",
+    "ssh_fill_password": False,
+    "session_count": 1,
+    "log_dir": "",
+    "host": "",
+    "port": "",
+    "web_login": True,
+    "auto_account": "",
+    "auto_asset": "",
+    "auto_asset_pick": "",
+    "asset_prompt": "",
+    "asset_delay": 0,
+    "tcp_keepalive": False,
+}
+
+
+# --------------------------------------------------------------------------
+# 日志
+# --------------------------------------------------------------------------
+def ensure_tmp():
+    if not os.path.isdir(TMP_DIR):
+        os.makedirs(TMP_DIR, exist_ok=True)
+
+
+def log(msg):
+    try:
+        directory = effective_log_dir()
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "app.log"), "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+LOG_DIR_FILE = os.path.join(TMP_DIR, "log_dir.txt")
+
+
+def effective_log_dir() -> str:
+    """日志目录：优先用配置的自定义目录，否则用 %TEMP%\\BastionLogin。"""
+    try:
+        with open(LOG_DIR_FILE, "r", encoding="utf-8") as f:
+            path = f.read().strip()
+        if path:
+            return path
+    except Exception:
+        pass
+    return TMP_DIR
+
+
+def set_log_dir(cfg: dict) -> None:
+    path = (cfg.get("log_dir") or "").strip()
+    try:
+        ensure_tmp()
+        if path:
+            os.makedirs(path, exist_ok=True)
+            with open(LOG_DIR_FILE, "w", encoding="utf-8") as f:
+                f.write(path)
+        elif os.path.isfile(LOG_DIR_FILE):
+            os.remove(LOG_DIR_FILE)
+    except Exception as exc:
+        log("设置日志目录失败: %r" % (exc,))
+
+
+def log_path() -> str:
+    return os.path.join(effective_log_dir(), "app.log")
+
+
+def ensure_script_file() -> bool:
+    """确保登录脚本存在；打包版会从 exe 内置资源释放/升级到 exe 同目录。"""
+    need_copy = not os.path.isfile(SCRIPT_PATH)
+    if not need_copy:
+        try:
+            with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
+                head = f.read(600)
+            if SCRIPT_VERSION not in head:
+                if getattr(sys, "frozen", False):
+                    try:
+                        shutil.copyfile(SCRIPT_PATH, SCRIPT_PATH + ".bak")
+                    except Exception:
+                        pass
+                    need_copy = True
+                    log("登录脚本版本过旧，已备份并准备用内置版本覆盖")
+                else:
+                    log("警告：xshell_otp.py 版本与主程序不一致，建议删除该文件后重新启动自动生成")
+        except Exception:
+            need_copy = True
+    if not need_copy:
+        return True
+
+    bundle = getattr(sys, "_MEIPASS", "")
+    candidates = []
+    if bundle:
+        candidates.append(os.path.join(bundle, "xshell_otp.py"))
+    candidates.append(os.path.join(BASE_DIR, "xshell_otp.py"))
+    for src in candidates:
+        if not os.path.isfile(src):
+            continue
+        if os.path.abspath(src) == os.path.abspath(SCRIPT_PATH):
+            continue
+        try:
+            shutil.copyfile(src, SCRIPT_PATH)
+            log("已从内置资源生成登录脚本: %s" % SCRIPT_PATH)
+            return True
+        except Exception as exc:
+            log("生成登录脚本失败: %r" % (exc,))
+    return os.path.isfile(SCRIPT_PATH)
+
+
+# --------------------------------------------------------------------------
+# DPAPI 加解密（绑定当前 Windows 用户）
+# --------------------------------------------------------------------------
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+_crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+_crypt32.CryptProtectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB), ctypes.c_wchar_p, ctypes.POINTER(_DATA_BLOB),
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB),
+]
+_crypt32.CryptProtectData.restype = wintypes.BOOL
+_crypt32.CryptUnprotectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB), ctypes.POINTER(ctypes.c_wchar_p),
+    ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+    wintypes.DWORD, ctypes.POINTER(_DATA_BLOB),
+]
+_crypt32.CryptUnprotectData.restype = wintypes.BOOL
+_kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+_kernel32.LocalFree.restype = ctypes.c_void_p
+
+
+def _blob_in(data: bytes):
+    buf = ctypes.create_string_buffer(data, len(data))
+    blob = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    return blob, buf
+
+
+def dpapi_encrypt(text: str) -> str:
+    blob_in, _buf = _blob_in(text.encode("utf-8"))
+    blob_out = _DATA_BLOB()
+    ok = _crypt32.CryptProtectData(
+        ctypes.byref(blob_in), APP_NAME, None, None, None, 0, ctypes.byref(blob_out)
+    )
+    if not ok:
+        raise OSError("CryptProtectData failed: %d" % ctypes.get_last_error())
+    try:
+        raw = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return base64.b64encode(raw).decode("ascii")
+    finally:
+        _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+def dpapi_decrypt(b64: str) -> str:
+    raw = base64.b64decode(b64)
+    blob_in, _buf = _blob_in(raw)
+    blob_out = _DATA_BLOB()
+    ok = _crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+    )
+    if not ok:
+        raise OSError("CryptUnprotectData failed: %d" % ctypes.get_last_error())
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData).decode("utf-8")
+    finally:
+        _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+# --------------------------------------------------------------------------
+# 可移植加密（ChaCha20 + HMAC-SHA256，纯标准库）
+# 目的：DPAPI 只能在本机本账号解密，目录拷到别的机器就会退化成手动模式。
+# 因此种子同时存一份可移植副本，任何机器都能自动取用。
+# 注意：密钥由源码内置材料派生，只能防止配置文件被直接看穿，不能抗逆向。
+# --------------------------------------------------------------------------
+_PORTABLE_SALT = b"BastionLogin/portable/v1"
+_PORTABLE_PASS = b"RIS-bastion-login"
+
+
+def _portable_keys():
+    master = hashlib.pbkdf2_hmac("sha256", _PORTABLE_PASS, _PORTABLE_SALT, 120000, 32)
+    enc_key = hmac.new(master, b"stream", hashlib.sha256).digest()
+    mac_key = hmac.new(master, b"mac", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _rotl32(value: int, bits: int) -> int:
+    return ((value << bits) & 0xFFFFFFFF) | (value >> (32 - bits))
+
+
+def _chacha20_block(key: bytes, counter: int, nonce: bytes) -> bytes:
+    state = (
+        list(struct.unpack("<4I", b"expand 32-byte k"))
+        + list(struct.unpack("<8I", key))
+        + [counter]
+        + list(struct.unpack("<3I", nonce))
+    )
+    work = state[:]
+
+    def quarter(a, b, c, d):
+        work[a] = (work[a] + work[b]) & 0xFFFFFFFF
+        work[d] = _rotl32(work[d] ^ work[a], 16)
+        work[c] = (work[c] + work[d]) & 0xFFFFFFFF
+        work[b] = _rotl32(work[b] ^ work[c], 12)
+        work[a] = (work[a] + work[b]) & 0xFFFFFFFF
+        work[d] = _rotl32(work[d] ^ work[a], 8)
+        work[c] = (work[c] + work[d]) & 0xFFFFFFFF
+        work[b] = _rotl32(work[b] ^ work[c], 7)
+
+    for _ in range(10):
+        quarter(0, 4, 8, 12)
+        quarter(1, 5, 9, 13)
+        quarter(2, 6, 10, 14)
+        quarter(3, 7, 11, 15)
+        quarter(0, 5, 10, 15)
+        quarter(1, 6, 11, 12)
+        quarter(2, 7, 8, 13)
+        quarter(3, 4, 9, 14)
+
+    return struct.pack("<16I", *[(work[i] + state[i]) & 0xFFFFFFFF for i in range(16)])
+
+
+def _chacha20_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    out = bytearray()
+    for index in range(0, len(data), 64):
+        block = _chacha20_block(key, index // 64, nonce)
+        out.extend(a ^ b for a, b in zip(data[index:index + 64], block))
+    return bytes(out)
+
+
+def portable_encrypt(text: str) -> str:
+    enc_key, mac_key = _portable_keys()
+    nonce = os.urandom(12)
+    body = _chacha20_xor(enc_key, nonce, text.encode("utf-8"))
+    tag = hmac.new(mac_key, nonce + body, hashlib.sha256).digest()
+    return "P1:" + base64.b64encode(nonce + body + tag).decode("ascii")
+
+
+def portable_decrypt(blob: str) -> str:
+    if not blob.startswith("P1:"):
+        raise ValueError("不支持的可移植密钥格式")
+    raw = base64.b64decode(blob[3:])
+    if len(raw) < 12 + 32:
+        raise ValueError("可移植密钥长度异常")
+    nonce, body, tag = raw[:12], raw[12:-32], raw[-32:]
+    enc_key, mac_key = _portable_keys()
+    if not hmac.compare_digest(tag, hmac.new(mac_key, nonce + body, hashlib.sha256).digest()):
+        raise ValueError("可移植密钥校验失败（文件被截断或篡改）")
+    return _chacha20_xor(enc_key, nonce, body).decode("utf-8")
+
+
+# --------------------------------------------------------------------------
+# TOTP（RFC 6238）
+# --------------------------------------------------------------------------
+def b32decode(secret: str) -> bytes:
+    s = "".join(secret.split()).replace("-", "").upper().rstrip("=")
+    pad = (-len(s)) % 8
+    return base64.b32decode(s + "=" * pad, casefold=True)
+
+
+def parse_otpauth_uri(uri: str) -> dict:
+    """解析 otpauth:// 链接，取回密钥与全部参数。
+
+    二维码内容形如：
+    otpauth://totp/RIS:h_user?secret=BASE32&issuer=RIS&algorithm=SHA1&digits=6&period=30
+    """
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    text = uri.strip()
+    u = urlparse(text)
+    if u.scheme.lower() != "otpauth":
+        raise ValueError("不是 otpauth:// 链接")
+    kind = (u.netloc or "").lower()
+    if kind not in ("totp", "hotp"):
+        raise ValueError("无法识别的令牌类型：%s" % kind)
+    q = parse_qs(u.query)
+    secret = (q.get("secret") or [""])[0].strip()
+    if not secret:
+        raise ValueError("链接中缺少 secret 参数")
+    return {
+        "type": kind,
+        "label": unquote((u.path or "").lstrip("/")),
+        "secret": secret,
+        "digits": int((q.get("digits") or ["6"])[0]),
+        "period": int((q.get("period") or ["30"])[0]),
+        "algo": (q.get("algorithm") or ["SHA1"])[0].upper(),
+        "counter": int((q.get("counter") or ["0"])[0]),
+    }
+
+
+def totp(secret: str, digits: int = 6, period: int = 30, algo: str = "SHA1", offset: int = 0) -> str:
+    key = b32decode(secret)
+    counter = int((time.time() + offset) // period)
+    digest = hmac.new(key, struct.pack(">Q", counter), getattr(hashlib, algo.lower())).digest()
+    # 摘要短于 20 字节时收敛偏移，避免越界（SHA 系列不受影响）
+    off = (digest[-1] & 0x0F) % max(1, len(digest) - 3)
+    code = (
+        (digest[off] & 0x7F) << 24
+        | (digest[off + 1] & 0xFF) << 16
+        | (digest[off + 2] & 0xFF) << 8
+        | (digest[off + 3] & 0xFF)
+    )
+    return str(code % (10 ** digits)).zfill(digits)
+
+
+def totp_remaining(period: int = 30, offset: int = 0) -> int:
+    return period - int((time.time() + offset) % period)
+
+
+# --------------------------------------------------------------------------
+# 网络校时（让算码不依赖本机时钟：域控时间不准时本机时间会被周期拉回）
+# --------------------------------------------------------------------------
+NTP_SERVERS = ["ntp.aliyun.com", "cn.pool.ntp.org", "time.windows.com"]
+_NTP = {"ts": 0.0, "skew": None, "lock": threading.Lock()}
+
+
+def _query_ntp(host: str, timeout: float) -> float:
+    import socket
+
+    pkt = b"\x1b" + 47 * b"\0"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        t0 = time.time()
+        s.sendto(pkt, (host, 123))
+        data, _ = s.recvfrom(1024)
+        t3 = time.time()
+    finally:
+        s.close()
+    if len(data) < 48:
+        raise ValueError("short ntp reply")
+    ints, frac = struct.unpack("!II", data[40:48])
+    remote = ints - 2208988800 + frac / 2 ** 32
+    return remote - (t0 + t3) / 2.0
+
+
+def refresh_ntp_skew(timeout: float = 1.2):
+    vals = []
+    for h in NTP_SERVERS:
+        try:
+            vals.append(_query_ntp(h, timeout))
+        except Exception:
+            pass
+    skew = None
+    if vals:
+        vals.sort()
+        skew = vals[len(vals) // 2]
+    with _NTP["lock"]:
+        _NTP["skew"] = skew
+        _NTP["ts"] = time.time()
+    return skew
+
+
+def start_ntp_refresher(interval: int = 120):
+    def loop():
+        while True:
+            try:
+                refresh_ntp_skew()
+            except Exception:
+                pass
+            time.sleep(interval)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def current_offset(cfg: dict) -> int:
+    """优先使用网络校时偏差；NTP 不可达时回退到配置的静态补偿值。
+
+    缓存为空时先同步测一次：网页登录是独立进程，若不测就会用 0 偏移，
+    与本机实际偏差不一致，导致两端算出的验证码对不上。
+    """
+    base = int(cfg.get("time_offset", 0) or 0)
+    if cfg.get("auto_ntp", True):
+        with _NTP["lock"]:
+            skew = _NTP["skew"]
+        if skew is None:
+            skew = refresh_ntp_skew()
+        if skew is not None:
+            return int(round(skew))
+    return base
+
+
+# --------------------------------------------------------------------------
+# 配置
+# --------------------------------------------------------------------------
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CFG)
+    if os.path.isfile(CFG_PATH):
+        try:
+            with open(CFG_PATH, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception as exc:
+            log("配置读取失败: %r" % (exc,))
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    with open(CFG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    _SECRET_CACHE["token"] = None
+    _SECRET_CACHE["value"] = ""
+
+
+_SECRET_CACHE = {"token": None, "value": ""}
+
+
+def get_secret(cfg: dict) -> str:
+    """取种子：先试本机 DPAPI，失败再试可移植副本（换机器/换账号后可自动使用）。"""
+    enc = (cfg.get("secret_enc") or "").strip()
+    portable = (cfg.get("secret_portable") or "").strip()
+    token = enc + "|" + portable
+    if _SECRET_CACHE["token"] == token:
+        return _SECRET_CACHE["value"]
+
+    value = ""
+    if enc:
+        try:
+            value = dpapi_decrypt(enc)
+        except Exception as exc:
+            log("DPAPI 解密失败（跨机器/跨账号属正常），改用可移植密钥: %r" % (exc,))
+    if not value and portable:
+        try:
+            value = portable_decrypt(portable)
+        except Exception as exc:
+            log("可移植密钥解密失败: %r" % (exc,))
+
+    _SECRET_CACHE["token"] = token
+    _SECRET_CACHE["value"] = value
+    return value
+
+
+def get_password(cfg: dict) -> str:
+    """SSH 登录口令：填了就由登录脚本回填，留空沿用 Xshell 会话里的口令。"""
+    enc = (cfg.get("password_enc") or "").strip()
+    if not enc:
+        return ""
+    try:
+        return dpapi_decrypt(enc)
+    except Exception as exc:
+        log("登录口令解密失败: %r" % (exc,))
+        return ""
+
+
+def get_web_password(cfg: dict) -> str:
+    """网页端口令；未单独配置时复用 SSH 登录口令。"""
+    enc = (cfg.get("web_password_enc") or "").strip()
+    if enc:
+        try:
+            return dpapi_decrypt(enc)
+        except Exception as exc:
+            log("网页口令解密失败: %r" % (exc,))
+            return ""
+    return get_password(cfg)
+
+
+def sync_secret_blobs(cfg: dict) -> bool:
+    """把已能取到的种子补齐为「DPAPI + 可移植」双形态，返回配置是否有变化。
+
+    跨机器打开时 DPAPI 段一定解不开，这里会用本机 DPAPI 重新封装一份，
+    让该机器下次启动不再走回退分支。
+    """
+    secret = get_secret(cfg)
+    if not secret:
+        return False
+    changed = False
+    enc = (cfg.get("secret_enc") or "").strip()
+    enc_ok = False
+    if enc:
+        try:
+            enc_ok = dpapi_decrypt(enc) == secret
+        except Exception:
+            enc_ok = False
+    if not enc_ok:
+        try:
+            cfg["secret_enc"] = dpapi_encrypt(secret)
+            changed = True
+        except Exception as exc:
+            log("补写 DPAPI 种子失败: %r" % (exc,))
+    if not (cfg.get("secret_portable") or "").strip():
+        cfg["secret_portable"] = portable_encrypt(secret)
+        changed = True
+    return changed
+
+
+# --------------------------------------------------------------------------
+# 路径自动探测（跨机器拷贝后无需手改配置）
+# --------------------------------------------------------------------------
+def _documents_dir() -> str:
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "Personal")
+        return os.path.expandvars(value)
+    except Exception:
+        return os.path.join(os.path.expanduser("~"), "Documents")
+
+
+def detect_browsers() -> dict:
+    """检测可用的浏览器内核：系统 Edge、Chrome、Playwright 自带 Chromium。"""
+    found = {"msedge": False, "chrome": False, "chromium": False}
+    edge_paths = [
+        os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("ProgramFiles", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+    for path in edge_paths:
+        if path and os.path.isfile(path):
+            found["msedge"] = True
+            break
+    chrome_paths = [
+        os.path.join(os.environ.get("ProgramFiles", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+    ]
+    for path in chrome_paths:
+        if path and os.path.isfile(path):
+            found["chrome"] = True
+            break
+    try:
+        base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright")
+        if os.path.isdir(base):
+            for name in os.listdir(base):
+                if name.lower().startswith("chromium-"):
+                    found["chromium"] = True
+                    break
+    except Exception:
+        pass
+    return found
+
+
+def install_chromium() -> None:
+    """启动独立控制台下载 Playwright 自带 Chromium（无需安装 Edge/Chrome）。"""
+    try:
+        if getattr(sys, "frozen", False):
+            from playwright._impl._driver import compute_driver_executable, get_driver_env
+
+            driver, cli = compute_driver_executable()
+            cmd = [str(driver), str(cli), "install", "chromium"]
+            env = get_driver_env()
+        else:
+            cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
+            env = None
+        subprocess.Popen(
+            cmd, env=env,
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+    except Exception as exc:
+        log("启动 Chromium 下载失败: %r" % (exc,))
+
+
+def _session_rank(path: str):
+    low = os.path.basename(path).lower()
+    hit = 0 if ("堡垒" in low or "bastion" in low or "ris" in low) else 1
+    return (hit, low)
+
+
+def find_session(preferred: str = "") -> str:
+    """定位 Xshell 会话文件：优先配置值，其次在 NetSarang Sessions 目录里搜索。"""
+    cands = []
+    if preferred:
+        cands.append(preferred)
+    roots = [
+        _documents_dir(),
+        os.path.join(os.path.expanduser("~"), "Documents"),
+        os.path.join(os.path.expanduser("~"), "OneDrive", "Documents"),
+    ]
+    seen = set()
+    for root in roots:
+        if not root or root.lower() in seen:
+            continue
+        seen.add(root.lower())
+        base = os.path.join(root, "NetSarang Computer")
+        if not os.path.isdir(base):
+            continue
+        try:
+            versions = sorted(os.listdir(base), reverse=True)
+        except Exception:
+            continue
+        for ver in versions:
+            sess_dir = os.path.join(base, ver, "Xshell", "Sessions")
+            if not os.path.isdir(sess_dir):
+                continue
+            try:
+                for name in os.listdir(sess_dir):
+                    if name.lower().endswith(".xsh"):
+                        cands.append(os.path.join(sess_dir, name))
+            except Exception:
+                pass
+
+    # 部分安装把会话放在 %APPDATA%\NetSarang\Xshell\Sessions
+    extra_dir = os.path.join(os.environ.get("APPDATA", ""), "NetSarang", "Xshell", "Sessions")
+    if os.path.isdir(extra_dir):
+        try:
+            for name in os.listdir(extra_dir):
+                if name.lower().endswith(".xsh"):
+                    cands.append(os.path.join(extra_dir, name))
+        except Exception:
+            pass
+
+    existing = [cand for cand in cands if cand and os.path.isfile(cand)]
+    if not existing:
+        return ""
+    if preferred and os.path.isfile(preferred):
+        return preferred
+    return sorted(existing, key=_session_rank)[0]
+
+
+def find_xshell(preferred: str = "") -> str:
+    """定位 Xshell.exe：配置值 -> 注册表 -> Program Files -> PATH。"""
+    cands = []
+    if preferred:
+        cands.append(preferred)
+
+    try:
+        import winreg
+    except Exception:
+        winreg = None
+    if winreg is not None:
+        for hive, base in (
+            (winreg.HKEY_CURRENT_USER, r"Software\NetSarang\Xshell"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\NetSarang\Xshell"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\NetSarang\Xshell"),
+        ):
+            try:
+                with winreg.OpenKey(hive, base) as key:
+                    count = winreg.QueryInfoKey(key)[0]
+                    for i in range(count):
+                        try:
+                            ver = winreg.EnumKey(key, i)
+                            with winreg.OpenKey(key, ver) as sub:
+                                for name in ("InstallPath", "Install Dir", "Path"):
+                                    try:
+                                        value, _ = winreg.QueryValueEx(sub, name)
+                                    except OSError:
+                                        continue
+                                    if isinstance(value, str) and value.strip():
+                                        cands.append(os.path.join(value, "Xshell.exe"))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        root = os.environ.get(env)
+        if not root:
+            continue
+        base = os.path.join(root, "NetSarang")
+        if not os.path.isdir(base):
+            continue
+        try:
+            names = sorted(os.listdir(base), reverse=True)
+        except Exception:
+            continue
+        for name in names:
+            cands.append(os.path.join(base, name, "Xshell.exe"))
+
+    try:
+        probe = subprocess.run(
+            ["where", "Xshell.exe"], capture_output=True, encoding="gbk",
+            errors="replace", timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        cands.extend(line.strip() for line in (probe.stdout or "").splitlines() if line.strip())
+    except Exception:
+        pass
+
+    for cand in cands:
+        if cand and os.path.isfile(cand):
+            return cand
+    return ""
+
+
+# --------------------------------------------------------------------------
+# 会话文件注入
+# --------------------------------------------------------------------------
+AUTH_SECTION = "[CONNECTION:AUTHENTICATION]"
+KEEPALIVE_SECTION = "[CONNECTION:KEEPALIVE]"
+
+
+def _decode_session(raw: bytes):
+    """返回 (文本, 编码, BOM)。写回时必须保持原编码，否则 Xshell 会读坏会话。"""
+    if raw[:2] == b"\xff\xfe":
+        return raw[2:].decode("utf-16-le", "replace"), "utf-16-le", b"\xff\xfe"
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw[3:].decode("utf-8", "replace"), "utf-8", b"\xef\xbb\xbf"
+    try:
+        return raw.decode("utf-8"), "utf-8", b""
+    except UnicodeDecodeError:
+        return raw.decode("utf-16-le", "replace"), "utf-16-le", b""
+
+
+def read_session_fields(path: str) -> dict:
+    """读取会话文件里的主机/端口/账号，供界面回显与注入校验。"""
+    fields = {"Host": "", "Port": "", "UserName": "", "Protocol": ""}
+    if not path or not os.path.isfile(path):
+        return fields
+    try:
+        with open(path, "rb") as f:
+            text, _codec, _bom = _decode_session(f.read())
+    except Exception as exc:
+        log("读取会话字段失败: %r" % (exc,))
+        return fields
+    section = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped.upper()
+            continue
+        if "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if section == "[CONNECTION]" and key in ("Host", "Port", "Protocol"):
+            fields[key] = value
+        elif section == AUTH_SECTION and key == "UserName":
+            fields["UserName"] = value
+    return fields
+
+
+def read_session_account(path: str) -> str:
+    """从会话文件 [CONNECTION:AUTHENTICATION] 段读取 UserName，读不到返回空串。"""
+    return read_session_fields(path).get("UserName", "")
+
+
+def patch_session(src: str, dst: str, script: str, cfg: dict) -> None:
+    """复制会话文件并注入登录脚本字段，原文件不做任何改动。
+
+    - 已有键就地覆盖，缺失键补写，小节缺失整段追加，避免哑失败；
+    - 配置了主机/端口/账号时一并覆盖；
+    - 配置了自定义口令时清空会话里的 Password，改由登录脚本回填。
+    """
+    with open(src, "rb") as f:
+        text, codec, bom = _decode_session(f.read())
+
+    user = (cfg.get("username") or "").strip()
+    host = (cfg.get("host") or "").strip()
+    port = str(cfg.get("port") or "").strip()
+    use_custom_pwd = bool(get_password(cfg)) and bool(cfg.get("ssh_fill_password"))
+    keepalive_needed = bool(cfg.get("tcp_keepalive"))
+
+    auth_values = {
+        "useinitscript": "UseInitScript=1",
+        "scriptpath": "ScriptPath=" + script,
+        "scriptparam": "ScriptParam=",
+        "useexpectsend": "UseExpectSend=0",
+    }
+
+    lines = text.splitlines()
+    existing = {}
+    section = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped.upper()
+            existing.setdefault(section, set())
+            continue
+        if "=" in stripped and section:
+            existing.setdefault(section, set()).add(stripped.split("=", 1)[0].strip())
+
+    def missing(section_name):
+        keys = []
+        lower = {k.lower() for k in existing.get(section_name, set())}
+        if section_name == "[CONNECTION]":
+            if host and "host" not in lower:
+                keys.append("Host=" + host)
+            if port and "port" not in lower:
+                keys.append("Port=" + port)
+        elif section_name == AUTH_SECTION:
+            for key, value in auth_values.items():
+                if key not in lower:
+                    keys.append(value)
+            if user and "username" not in lower:
+                keys.append("UserName=" + user)
+            if use_custom_pwd and "password" not in lower:
+                keys.append("Password=")
+        elif section_name == KEEPALIVE_SECTION and keepalive_needed:
+            if "tcpkeepalive" not in lower:
+                keys.append("TCPKeepAlive=1")
+        return keys
+
+    out = []
+    section = ""
+    seen_sections = set()
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped.upper()
+            seen_sections.add(section)
+            out.append(line)
+            out.extend(missing(section))
+            continue
+
+        key = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
+        key_low = key.lower()
+
+        if section == "[CONNECTION]":
+            if key_low == "host" and host:
+                out.append("Host=" + host)
+                continue
+            if key_low == "port" and port:
+                out.append("Port=" + port)
+                continue
+
+        if section == AUTH_SECTION:
+            if key_low in auth_values:
+                out.append(auth_values[key_low])
+                continue
+            if key_low == "username" and user:
+                out.append("UserName=" + user)
+                continue
+            if key_low == "password":
+                out.append("Password=" if use_custom_pwd else line)
+                continue
+
+        if section == KEEPALIVE_SECTION and key_low == "tcpkeepalive" and keepalive_needed:
+            out.append("TCPKeepAlive=1")
+            continue
+
+        out.append(line)
+
+    for section_name in ("[CONNECTION]", AUTH_SECTION):
+        if section_name in seen_sections:
+            continue
+        keys = missing(section_name)
+        if keys:
+            out.append(section_name)
+            out.extend(keys)
+    if keepalive_needed and KEEPALIVE_SECTION not in seen_sections:
+        out.append(KEEPALIVE_SECTION)
+        out.append("TCPKeepAlive=1")
+
+    body = "\r\n".join(out)
+    with open(dst, "wb") as f:
+        f.write(bom + body.encode(codec))
+
+
+# --------------------------------------------------------------------------
+# 验证码刷新线程
+# --------------------------------------------------------------------------
+class CodeFeeder(threading.Thread):
+    """按秒刷新有效验证码，供 Xshell 脚本在提示符出现瞬间读取。"""
+
+    def __init__(self, cfg: dict, duration: int = 300):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.duration = duration
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        ensure_tmp()
+        deadline = time.time() + self.duration
+        last_offset = None
+        while time.time() < deadline and not self._stop.is_set():
+            try:
+                secret = get_secret(self.cfg)
+                if not secret:
+                    return
+                # 每轮重算：NTP 偏差在登录过程中被刷新时能立即生效
+                offset = current_offset(self.cfg)
+                if offset != last_offset:
+                    log("验证码时钟补偿 %+d 秒" % offset)
+                    last_offset = offset
+                digits = int(self.cfg.get("digits", 6))
+                period = int(self.cfg.get("period", 30))
+                algo = self.cfg.get("algo", "SHA1")
+                code = totp(secret, digits, period, algo, offset)
+                expires = (int((time.time() + offset) // period) + 1) * period - offset
+                with open(CODE_FILE, "w", encoding="utf-8") as f:
+                    f.write("%s|%d" % (code, expires))
+            except Exception as exc:
+                log("验证码刷新异常: %r" % (exc,))
+            time.sleep(1.0)
+
+
+# --------------------------------------------------------------------------
+# 启动流程
+# --------------------------------------------------------------------------
+def clean_code_file():
+    try:
+        if os.path.isfile(CODE_FILE):
+            os.remove(CODE_FILE)
+    except Exception:
+        pass
+
+
+def write_code_file(code: str, ttl: int = 240) -> None:
+    """写入一次性验证码，有效期 ttl 秒（手动模式使用）。"""
+    ensure_tmp()
+    with open(CODE_FILE, "w", encoding="utf-8") as f:
+        f.write("%s|%d" % (code, int(time.time()) + ttl))
+
+
+ACCOUNT_FILE = os.path.join(TMP_DIR, "account.txt")
+ASSET_FILE = os.path.join(TMP_DIR, "asset.txt")
+ASSET_PICK_FILE = os.path.join(TMP_DIR, "asset_pick.txt")
+ASSET_PROMPT_FILE = os.path.join(TMP_DIR, "asset_prompt.txt")
+ASSET_DELAY_FILE = os.path.join(TMP_DIR, "asset_delay.txt")
+SESSION_HINT_FILE = os.path.join(TMP_DIR, "session_hint.txt")
+STATUS_FILE = os.path.join(TMP_DIR, "status.txt")
+_FEEDERS = []
+
+
+def _write_or_remove(path: str, value: str) -> None:
+    try:
+        if value:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(value)
+        elif os.path.isfile(path):
+            os.remove(path)
+    except Exception as exc:
+        log("写入 %s 失败: %r" % (os.path.basename(path), exc))
+
+
+def write_auto_inputs(cfg: dict, src: str = "") -> None:
+    """把资产自动化配置落成脚本可读的文件；留空则清除，避免上次残留。"""
+    # 帐号选择步骤当前流程用不到，清掉历史残留，避免脚本误发
+    _write_or_remove(ACCOUNT_FILE, "")
+    _write_or_remove(ASSET_FILE, str(cfg.get("auto_asset", "") or "").strip())
+    _write_or_remove(ASSET_PICK_FILE, str(cfg.get("auto_asset_pick", "") or "").strip())
+    _write_or_remove(ASSET_PROMPT_FILE, str(cfg.get("asset_prompt", "") or "").strip())
+    delay = cfg.get("asset_delay", 0) or 0
+    try:
+        delay = int(delay)
+    except Exception:
+        delay = 0
+    _write_or_remove(ASSET_DELAY_FILE, str(delay) if delay > 0 else "")
+    hint = os.path.splitext(os.path.basename(src))[0] if src else ""
+    _write_or_remove(SESSION_HINT_FILE, hint)
+
+
+def clean_status_file() -> None:
+    for name in ["status.txt"] + ["status_%d.txt" % i for i in range(1, 5)]:
+        try:
+            path = os.path.join(TMP_DIR, name)
+            if os.path.isfile(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+
+def read_status():
+    """读取单会话状态文件（兼容旧调用）。"""
+    try:
+        with open(STATUS_FILE, "r", encoding="utf-8") as f:
+            ts, state, detail = f.read().strip().split("|", 2)
+        return int(ts), state, detail
+    except Exception:
+        return 0, "", ""
+
+
+def read_statuses(count: int = 4):
+    """读取每个会话各自的状态文件，避免多会话互相覆盖。"""
+    result = []
+    for index in range(1, count + 1):
+        path = os.path.join(TMP_DIR, "status_%d.txt" % index)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                ts, state, detail = f.read().strip().split("|", 2)
+            result.append((int(ts), state, detail))
+        except Exception:
+            result.append((0, "", ""))
+    return result
+
+
+def stop_feeders() -> None:
+    for feeder in list(_FEEDERS):
+        feeder.stop()
+    _FEEDERS[:] = []
+
+
+def stop_web_login() -> int:
+    """结束旧的网页登录进程及其浏览器子进程，避免旧窗口残留。"""
+    stopped = 0
+    try:
+        out = subprocess.run(
+            ["wmic", "process", "get", "ProcessId,Name,CommandLine", "/format:csv"],
+            capture_output=True, encoding="gbk", errors="replace", timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        for line in (out.stdout or "").splitlines():
+            low = line.lower()
+            matched = ("web_login.py" in low or "--web-login" in low
+                       or ("browser_profile" in low and ("msedge" in low or "chrome" in low)))
+            if not matched:
+                continue
+            match = re.search(r",(\d+)\s*$", line)
+            if not match:
+                continue
+            subprocess.run(
+                ["taskkill", "/PID", match.group(1), "/T", "/F"],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            stopped += 1
+    except Exception as exc:
+        log("停止旧网页登录进程失败: %r" % (exc,))
+    return stopped
+
+
+def start_web_login(cfg: dict) -> str:
+    """单独拉起网页门户登录，不依赖 Xshell。"""
+    if not (cfg.get("host") or "").strip():
+        return "未配置堡垒机主机地址，请先在「设置 → 登录」里填写（如 ris.example.com）"
+    frozen = getattr(sys, "frozen", False)
+    web_script = os.path.join(BASE_DIR, "web_login.py")
+    if not frozen:
+        if not os.path.isfile(web_script):
+            return "网页登录脚本缺失：%s" % web_script
+        try:
+            import importlib.util
+
+            if importlib.util.find_spec("playwright") is None:
+                return "未安装 playwright，请执行：python -m pip install playwright"
+        except Exception:
+            pass
+    if not get_web_password(cfg):
+        log("网页口令未配置，将只预填账号")
+
+    ensure_tmp()
+    stopped = stop_web_login()
+    if stopped:
+        log("已停止 %d 个旧网页登录进程" % stopped)
+    try:
+        if frozen:
+            cmd = [sys.executable, "--web-login"]
+        else:
+            cmd = [sys.executable, web_script]
+        subprocess.Popen(cmd, close_fds=True)
+        log("已拉起网页登录进程")
+        extra = "（已重启旧窗口）" if stopped else ""
+        return "已拉起网页登录%s，浏览器窗口稍后出现；日志：%s" % (
+            extra, os.path.join(effective_log_dir(), "web.log"))
+    except Exception as exc:
+        log("拉起网页登录失败: %r" % (exc,))
+        return "拉起网页登录失败：%s" % exc
+
+
+def _make_slot_script(index: int, delay: int) -> str:
+    """为每个会话生成独立脚本副本，写入会话序号与延迟，避免并发抢同一个验证码。"""
+    with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
+        content = f.read()
+    content = content.replace("__SESSION_SLOT__ = 0", "__SESSION_SLOT__ = %d" % index)
+    content = content.replace("__SESSION_DELAY__ = 0", "__SESSION_DELAY__ = %d" % delay)
+    ensure_tmp()
+    path = os.path.join(TMP_DIR, "xshell_otp_%d.py" % index)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return path
+
+
+def do_login(cfg: dict, manual_code: str = "", mode: str = "xshell", count: int = 1) -> str:
+    """执行一次登录，返回给界面显示的状态文本。
+
+    manual_code 非空时优先使用手动输入的验证码，无需配置 TOTP 种子。
+    count 为要拉起的 Xshell 会话数量（1~4）。
+    """
+    secret = get_secret(cfg)
+    manual = re.sub(r"\D", "", manual_code or "")
+
+    if manual:
+        if len(manual) < 6:
+            return "手动验证码长度不足 6 位"
+        source = "手动"
+    elif secret:
+        try:
+            b32decode(secret)
+        except Exception:
+            return "TOTP 种子格式非法，应为 base32 字符串"
+        source = "TOTP"
+    else:
+        return "未配置 TOTP 种子。可在「手动验证码」里填入 FreeOTP 的 6 位码后直接登录"
+
+    src = find_session(cfg.get("session") or "")
+    if not src:
+        return "找不到 Xshell 会话文件（.xsh），请在「设置」里指定"
+    exe = find_xshell(cfg.get("xshell") or "")
+    if not exe:
+        return "找不到 Xshell.exe，请在「设置」里指定安装路径"
+    if not ensure_script_file():
+        return "登录脚本缺失且无法自动生成：%s" % SCRIPT_PATH
+    if not SCRIPT_PATH.isascii():
+        log("警告：登录脚本路径含中文等非 ASCII 字符，Xshell 可能无法执行：%s" % SCRIPT_PATH)
+
+    changed = False
+    if src != (cfg.get("session") or ""):
+        cfg["session"] = src
+        changed = True
+        log("自动探测到会话文件: %s" % src)
+    if exe != (cfg.get("xshell") or ""):
+        cfg["xshell"] = exe
+        changed = True
+        log("自动探测到 Xshell: %s" % exe)
+    if changed:
+        try:
+            save_config(cfg)
+        except Exception as exc:
+            log("回写自动探测结果失败（不影响登录）: %r" % (exc,))
+
+    ensure_tmp()
+    clean_code_file()
+    clean_status_file()
+    write_auto_inputs(cfg, src)
+    sess_user = read_session_account(src)
+    cfg_user = (cfg.get("username") or "").strip()
+    # 会话文件才代表当前机器的真实账号；配置里的旧值可能来自别人的机器
+    who = (sess_user or cfg_user).strip()
+    if cfg_user and sess_user and cfg_user != sess_user:
+        cfg["username"] = sess_user
+        try:
+            save_config(cfg)
+        except Exception as exc:
+            log("回写会话账号失败（不影响登录）: %r" % (exc,))
+        log("配置账号与本机会话不一致，改用会话账号: %s" % sess_user)
+    if who:
+        log("会话账号: %s" % who)
+
+    pwd = get_password(cfg) if cfg.get("ssh_fill_password") else ""
+    if pwd:
+        try:
+            with open(PWD_FILE, "w", encoding="utf-8") as f:
+                f.write(pwd)
+            log("已投递自定义登录口令，等待脚本回填")
+        except Exception as exc:
+            log("投递登录口令失败: %r" % (exc,))
+    elif os.path.isfile(PWD_FILE):
+        try:
+            os.remove(PWD_FILE)
+        except Exception:
+            pass
+
+    if source == "手动":
+        write_code_file(manual, ttl=240)
+    else:
+        if cfg.get("auto_ntp", True):
+            refresh_ntp_skew()
+        feeder = CodeFeeder(cfg, duration=300)
+        feeder.start()
+        _FEEDERS.append(feeder)
+        _FEEDERS[:] = [f for f in _FEEDERS if f.is_alive()]
+
+    ensure_tmp()
+    period = int(cfg.get("period", 30) or 30)
+    try:
+        count = max(1, min(4, int(count or 1)))
+    except Exception:
+        count = 1
+
+    opened = 0
+    stamp = time.strftime("%H%M%S")
+    for index in range(1, count + 1):
+        delay = (index - 1) * period + (5 if index > 1 else 0)
+        try:
+            slot_script = _make_slot_script(index, delay)
+        except Exception as exc:
+            log("生成第 %d 个会话脚本失败: %r" % (index, exc))
+            continue
+        dst = os.path.join(TMP_DIR, "session_%s_%d.xsh" % (stamp, index))
+        try:
+            patch_session(src, dst, slot_script, cfg)
+        except Exception as exc:
+            log("第 %d 个会话注入失败: %r" % (index, exc))
+            continue
+        try:
+            subprocess.Popen([exe, dst], close_fds=True)
+            opened += 1
+        except Exception as exc:
+            log("拉起第 %d 个 Xshell 会话失败: %r" % (index, exc))
+
+    if opened == 0:
+        return "拉起 Xshell 失败，请查看日志：%s" % log_path()
+
+    log("已启动 %d 个登录会话（验证码来源=%s）" % (opened, source))
+
+    if mode in ("web", "both"):
+        start_web_login(cfg)
+
+    prefix = "（账号 %s）" % who if who else ""
+    note = ""
+    if mode in ("web", "both") and not get_web_password(cfg):
+        note = "；网页端未配置口令，只预填账号（设置 → 登录凭据 → 口令）"
+    return "已拉起 %d 个 Xshell 会话%s（验证码来源：%s），等待二次认证提示…%s" % (
+        opened, prefix, source, note)
+
+
+# --------------------------------------------------------------------------
+# 界面
+# --------------------------------------------------------------------------
+def ui_scale() -> float:
+    try:
+        dc = ctypes.windll.user32.GetDC(0)
+        dpi = ctypes.windll.gdi32.GetDeviceCaps(dc, 88)
+        ctypes.windll.user32.ReleaseDC(0, dc)
+        return max(1.0, dpi / 96.0)
+    except Exception:
+        return 1.0
+
+
+def enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def run_gui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    enable_dpi_awareness()
+    scale = ui_scale()
+    ensure_script_file()
+    cfg = load_config()
+    if not os.path.isfile(CFG_PATH):
+        try:
+            save_config(cfg)
+            log("config.json 不存在，已生成默认配置: %s" % CFG_PATH)
+        except Exception as exc:
+            log("生成默认配置失败（目录可能只读）: %r" % (exc,))
+    if sync_secret_blobs(cfg):
+        try:
+            save_config(cfg)
+            log("已补齐种子双形态存储（DPAPI + 可移植）")
+        except Exception as exc:
+            log("补齐种子双形态后写配置失败: %r" % (exc,))
+    start_ntp_refresher()
+    set_log_dir(cfg)
+
+    root = tk.Tk()
+    root.title("堡垒机一键登录")
+    root.tk.call("tk", "scaling", scale * 1.333)
+    root.geometry("%dx%d" % (int(520 * scale), int(500 * scale)))
+    root.minsize(int(520 * scale), int(480 * scale))
+    root.resizable(True, True)
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("vista")
+    except Exception:
+        pass
+    style.configure("Title.TLabel", font=("Microsoft YaHei UI", 14, "bold"))
+    style.configure("Sub.TLabel", font=("Microsoft YaHei UI", 9), foreground="#666")
+    style.configure("Status.TLabel", font=("Microsoft YaHei UI", 9), foreground="#0b5fff")
+
+    status_var = tk.StringVar(value="就绪")
+    code_var = tk.StringVar(value="--")
+    head_var = tk.StringVar(value="RIS 堡垒机")
+    account_var = tk.StringVar(value="账号读取中… · 二次认证 TOTP")
+
+    ttk.Label(root, textvariable=head_var, style="Title.TLabel").pack(pady=(14, 2))
+    ttk.Label(root, textvariable=account_var, style="Sub.TLabel").pack()
+
+    def refresh_account():
+        sess = find_session(cfg.get("session") or "")
+        fields = read_session_fields(sess) if sess else {}
+        host = (cfg.get("host") or fields.get("Host") or "").strip()
+        port = str(cfg.get("port") or fields.get("Port") or "").strip()
+        title = "RIS 堡垒机"
+        if host:
+            title += "  %s%s" % (host, (":" + port) if port else "")
+        head_var.set(title)
+        who = (fields.get("UserName") or cfg.get("username") or "").strip()
+        pwd_mode = "自定义口令" if get_password(cfg) else "Xshell 已存口令"
+        if who:
+            account_var.set("账号 %s · %s · 二次认证 TOTP" % (who, pwd_mode))
+        elif sess:
+            account_var.set("账号未识别（会话未保存用户名）· 二次认证 TOTP")
+        else:
+            account_var.set("账号未识别（未找到会话文件）· 二次认证 TOTP")
+
+    refresh_account()
+
+    if cfg.get("web_login", True):
+        try:
+            import importlib.util
+
+            if importlib.util.find_spec("playwright") is None:
+                status_var.set("未安装 playwright，网页登录会被跳过：请执行 python -m pip install playwright")
+        except Exception:
+            pass
+
+    if not os.access(BASE_DIR, os.W_OK):
+        status_var.set("程序目录不可写：请把程序放到 D:\\Tools 等可写目录，否则无法保存配置或释放登录脚本")
+
+    code_frame = ttk.Frame(root)
+    code_frame.pack(pady=12)
+    ttk.Label(code_frame, text="当前验证码", font=("Microsoft YaHei", 9)).pack(side=tk.LEFT, padx=(0, 8))
+    tk.Label(code_frame, textvariable=code_var, font=("Consolas", 20, "bold"), fg="#0a7d32").pack(side=tk.LEFT)
+
+    manual_var = tk.StringVar()
+    manual_frame = ttk.Frame(root)
+    manual_frame.pack(pady=(0, 4))
+    ttk.Label(manual_frame, text="手动验证码", font=("Microsoft YaHei", 9)).pack(side=tk.LEFT, padx=(0, 6))
+    manual_entry = ttk.Entry(manual_frame, textvariable=manual_var, width=12, font=("Consolas", 12))
+    manual_entry.pack(side=tk.LEFT)
+    ttk.Label(manual_frame, text="填 FreeOTP 的 6 位码（未配种子时用）",
+              font=("Microsoft YaHei", 8), foreground="#888").pack(side=tk.LEFT, padx=8)
+
+    btn_frame = ttk.Frame(root)
+    btn_frame.pack(pady=(4, 0))
+    btn_frame2 = ttk.Frame(root)
+    btn_frame2.pack(pady=(4, 0))
+    session_count_var = tk.StringVar(value=str(cfg.get("session_count", 1) or 1))
+
+    def refresh_code():
+        secret = get_secret(cfg)
+        if not secret:
+            code_var.set("--")
+            return
+        try:
+            off = current_offset(cfg)
+            code = totp(secret, int(cfg.get("digits", 6)), int(cfg.get("period", 30)), cfg.get("algo", "SHA1"), off)
+            code_var.set("%s  (%ds)" % (code, totp_remaining(int(cfg.get("period", 30)), off)))
+        except Exception:
+            code_var.set("配置错误")
+
+    def on_login():
+        status_var.set("正在准备…")
+        root.update_idletasks()
+        try:
+            count = int(session_count_var.get())
+        except Exception:
+            count = 1
+        count = max(1, min(4, count))
+        cfg["session_count"] = count
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+        msg = do_login(cfg, manual_var.get(), count=count)
+        status_var.set(msg)
+        refresh_account()
+        if not msg.startswith("已拉起"):
+            return
+        manual_var.set("")
+        base_ts = int(time.time())
+        state = {"seen": False}
+
+        def poll_status():
+            try:
+                if not root.winfo_exists():
+                    return
+            except Exception:
+                return
+            states = read_statuses(count)
+            parts = []
+            finished = 0
+            for idx, (_ts, name, detail) in enumerate(states, 1):
+                if not name:
+                    parts.append("会话%d 等待启动" % idx)
+                    continue
+                if name == "shell":
+                    parts.append("会话%d ✅ 已登录" % idx)
+                    finished += 1
+                elif name == "fail":
+                    parts.append("会话%d ❌ 失败" % idx)
+                    finished += 1
+                elif name == "timeout":
+                    parts.append("会话%d ⚠ 未识别" % idx)
+                    finished += 1
+                elif name == "otp":
+                    parts.append("会话%d 已发送验证码" % idx)
+                elif name == "ok":
+                    parts.append("会话%d 认证通过" % idx)
+                elif name == "asset":
+                    parts.append("会话%d 已选资产" % idx)
+                else:
+                    parts.append("会话%d 准备中" % idx)
+            if any(item[1] for item in states):
+                state["seen"] = True
+            summary = " | ".join(parts)
+            if finished >= count:
+                status_var.set("全部会话完成：" + summary)
+                return
+            elapsed = time.time() - base_ts
+            if not state["seen"] and elapsed > 25:
+                status_var.set(
+                    "脚本未被执行：请在 Xshell 的 工具→选项→高级 中确认脚本功能已启用，"
+                    "否则二次认证无法自动填写。")
+                return
+            status_var.set(summary)
+            if elapsed < 300:
+                root.after(1000, poll_status)
+            else:
+                status_var.set("等待超时：" + summary)
+
+        root.after(800, poll_status)
+
+    def on_test():
+        refresh_code()
+        secret = get_secret(cfg)
+        if not secret:
+            messagebox.showinfo(
+                "未配置种子",
+                "当前未配置 TOTP 种子，无法自动算码。\n\n"
+                "两种用法：\n"
+                "1) 直接在「手动验证码」里填 FreeOTP 的 6 位码，再点「一键登录」；\n"
+                "2) 在「设置」里填入 base32 种子，之后完全免手输。")
+            return
+        off = current_offset(cfg)
+        code = totp(secret, int(cfg.get("digits", 6)), int(cfg.get("period", 30)), cfg.get("algo", "SHA1"), off)
+        messagebox.showinfo(
+            "验证码自检",
+            "当前验证码：%s\n剩余有效：%d 秒\n时钟补偿：%+d 秒\n\n"
+            "请打开 FreeOTP 核对是否一致。\n"
+            "若不一致，关闭本窗口后运行 诊断验证码.bat，按提示反推真实参数。"
+            % (code, totp_remaining(int(cfg.get("period", 30)), off), off),
+        )
+
+    def on_settings():
+        win = tk.Toplevel(root)
+        win.title("设置")
+        win.geometry("%dx%d" % (int(660 * scale), int(540 * scale)))
+        win.minsize(int(620 * scale), int(470 * scale))
+        win.transient(root)
+        win.grab_set()
+
+        sess_now = read_session_fields(find_session(cfg.get("session") or ""))
+        secret_var = tk.StringVar(value=get_secret(cfg))
+        digits_var = tk.StringVar(value=str(cfg.get("digits", 6)))
+        period_var = tk.StringVar(value=str(cfg.get("period", 30)))
+        algo_var = tk.StringVar(value=cfg.get("algo", "SHA1"))
+        host_var = tk.StringVar(value=cfg.get("host") or sess_now.get("Host") or "")
+        port_var = tk.StringVar(value=str(cfg.get("port") or sess_now.get("Port") or ""))
+        user_var = tk.StringVar(value=sess_now.get("UserName") or cfg.get("username") or "")
+        pwd_var = tk.StringVar(value=get_password(cfg))
+        try:
+            webpwd_var = tk.StringVar(
+                value=dpapi_decrypt(cfg["web_password_enc"]) if cfg.get("web_password_enc") else "")
+        except Exception:
+            webpwd_var = tk.StringVar(value="")
+        session_var = tk.StringVar(value=cfg.get("session", DEFAULT_SESSION))
+        xshell_var = tk.StringVar(value=cfg.get("xshell", DEFAULT_XSHELL))
+        asset_var = tk.StringVar(value=cfg.get("auto_asset", ""))
+        pick_var = tk.StringVar(value=cfg.get("auto_asset_pick", ""))
+        prompt_var = tk.StringVar(value=cfg.get("asset_prompt", ""))
+        delay_var = tk.StringVar(value=str(cfg.get("asset_delay", 0) or 0))
+        logdir_var = tk.StringVar(value=cfg.get("log_dir", ""))
+        keep_var = tk.BooleanVar(value=bool(cfg.get("tcp_keepalive", False)))
+        fill_pwd_var = tk.BooleanVar(value=bool(cfg.get("ssh_fill_password", False)))
+
+        browser_choices = [
+            "自动（Edge → Chrome → 自带 Chromium）",
+            "Microsoft Edge",
+            "Google Chrome",
+            "Playwright 自带 Chromium（无需安装浏览器）",
+        ]
+        browser_values = {
+            "自动（Edge → Chrome → 自带 Chromium）": "auto",
+            "Microsoft Edge": "msedge",
+            "Google Chrome": "chrome",
+            "Playwright 自带 Chromium（无需安装浏览器）": "chromium",
+        }
+        browser_reverse = {v: k for k, v in browser_values.items()}
+        browser_var = tk.StringVar(
+            value=browser_reverse.get(cfg.get("web_browser", "auto"), browser_choices[0]))
+
+        pad = {"padx": 8, "pady": 5}
+
+        notebook = ttk.Notebook(win)
+        notebook.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+
+        tab_login = ttk.Frame(notebook)
+        tab_totp = ttk.Frame(notebook)
+        tab_asset = ttk.Frame(notebook)
+        notebook.add(tab_login, text="  登录  ")
+        notebook.add(tab_totp, text="  二次认证  ")
+        notebook.add(tab_asset, text="  资产与高级  ")
+
+        # ---------- 登录 ----------
+        g1 = ttk.Frame(tab_login)
+        g1.pack(fill="both", expand=True, padx=14, pady=14)
+        g1.columnconfigure(1, weight=1)
+
+        ttk.Label(g1, text="主机").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Entry(g1, textvariable=host_var).grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Label(g1, text="端口").grid(row=0, column=2, sticky="e", **pad)
+        ttk.Entry(g1, textvariable=port_var, width=8).grid(row=0, column=3, sticky="w", **pad)
+
+        ttk.Label(g1, text="账号").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(g1, textvariable=user_var).grid(row=1, column=1, columnspan=3, sticky="ew", **pad)
+
+        ttk.Label(g1, text="口令").grid(row=2, column=0, sticky="e", **pad)
+        pwd_entry = ttk.Entry(g1, textvariable=pwd_var, show="\u2022")
+        pwd_entry.grid(row=2, column=1, columnspan=2, sticky="ew", **pad)
+        pwd_btn = ttk.Button(g1, text="显示", width=6)
+        pwd_btn.grid(row=2, column=3, sticky="w", padx=6)
+
+        def toggle_pwd():
+            if pwd_btn["text"] == "显示":
+                pwd_entry.configure(show="")
+                pwd_btn.configure(text="隐藏")
+            else:
+                pwd_entry.configure(show="\u2022")
+                pwd_btn.configure(text="显示")
+
+        pwd_btn.configure(command=toggle_pwd)
+        ttk.Label(g1, text="留空 = 沿用会话已存口令；勾选下方开关后才由脚本回填",
+                  foreground="#888").grid(row=3, column=1, columnspan=3, sticky="w")
+
+        ttk.Label(g1, text="网页口令").grid(row=4, column=0, sticky="e", **pad)
+        webpwd_entry = ttk.Entry(g1, textvariable=webpwd_var, show="\u2022")
+        webpwd_entry.grid(row=4, column=1, columnspan=2, sticky="ew", **pad)
+        webpwd_btn = ttk.Button(g1, text="显示", width=6)
+        webpwd_btn.grid(row=4, column=3, sticky="w", padx=6)
+
+        def toggle_webpwd():
+            if webpwd_btn["text"] == "显示":
+                webpwd_entry.configure(show="")
+                webpwd_btn.configure(text="隐藏")
+            else:
+                webpwd_entry.configure(show="\u2022")
+                webpwd_btn.configure(text="显示")
+
+        webpwd_btn.configure(command=toggle_webpwd)
+        ttk.Label(g1, text="留空 = 与上面的登录口令相同",
+                  foreground="#888").grid(row=5, column=1, columnspan=3, sticky="w")
+
+        ttk.Label(g1, text="网页内核").grid(row=6, column=0, sticky="e", **pad)
+        ttk.Combobox(g1, textvariable=browser_var, values=browser_choices,
+                     state="readonly").grid(row=6, column=1, columnspan=2, sticky="ew", **pad)
+        ttk.Button(g1, text="下载 Chromium", width=14,
+                   command=lambda: install_chromium()).grid(row=6, column=3, sticky="w", padx=6)
+
+        found = detect_browsers()
+        found_names = [name for key, name in
+                       (("msedge", "Edge"), ("chrome", "Chrome"), ("chromium", "自带 Chromium"))
+                       if found.get(key)]
+        tip = ("已检测到：" + "、".join(found_names)) if found_names else \
+            "未检测到任何浏览器，请选「Playwright 自带 Chromium」并点「下载 Chromium」"
+        ttk.Label(g1, text=tip, foreground="#888").grid(row=7, column=1, columnspan=3, sticky="w")
+
+        ttk.Checkbutton(g1, text="由脚本回填 SSH 口令（实验性：Xshell 7/8）",
+                        variable=fill_pwd_var).grid(row=8, column=1, columnspan=3, sticky="w", pady=(6, 0))
+
+        # ---------- 二次认证 ----------
+        g2 = ttk.Frame(tab_totp)
+        g2.pack(fill="both", expand=True, padx=14, pady=14)
+        g2.columnconfigure(1, weight=1)
+
+        ttk.Label(g2, text="种子/链接").grid(row=0, column=0, sticky="e", **pad)
+        secret_entry = ttk.Entry(g2, textvariable=secret_var, show="\u2022")
+        secret_entry.grid(row=0, column=1, sticky="ew", **pad)
+        show_btn = ttk.Button(g2, text="显示", width=6)
+        show_btn.grid(row=0, column=2, sticky="w", padx=6)
+
+        def toggle_secret():
+            if show_btn["text"] == "显示":
+                secret_entry.configure(show="")
+                show_btn.configure(text="隐藏")
+            else:
+                secret_entry.configure(show="\u2022")
+                show_btn.configure(text="显示")
+
+        show_btn.configure(command=toggle_secret)
+        ttk.Label(g2, text="支持直接粘贴 otpauth:// 链接，保存时自动解析密钥与参数",
+                  foreground="#888").grid(row=1, column=1, columnspan=2, sticky="w")
+
+        ttk.Label(g2, text="位数").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Combobox(g2, textvariable=digits_var, values=["6", "8"], width=6,
+                     state="readonly").grid(row=2, column=1, sticky="w", **pad)
+        ttk.Label(g2, text="周期(秒)").grid(row=2, column=2, sticky="e", **pad)
+        ttk.Combobox(g2, textvariable=period_var, values=["30", "60"], width=6,
+                     state="readonly").grid(row=2, column=3, sticky="w", **pad)
+        ttk.Label(g2, text="算法").grid(row=3, column=0, sticky="e", **pad)
+        ttk.Combobox(g2, textvariable=algo_var, values=ALGO_CHOICES,
+                     width=8, state="readonly").grid(row=3, column=1, sticky="w", **pad)
+        ttk.Label(g2, text="仅前三项是 TOTP 标准算法",
+                  foreground="#888").grid(row=3, column=2, columnspan=2, sticky="w")
+        g2.columnconfigure(1, weight=1)
+
+        # ---------- 资产与高级 ----------
+        g3 = ttk.Frame(tab_asset)
+        g3.pack(fill="both", expand=True, padx=14, pady=14)
+        g3.columnconfigure(1, weight=1)
+
+        ttk.Label(g3, text="自动输入资产").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Entry(g3, textvariable=asset_var).grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Label(g3, text="IP/名称关键字，或纯数字序号", foreground="#888").grid(row=0, column=2, sticky="w")
+
+        ttk.Label(g3, text="资产列表序号").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(g3, textvariable=pick_var, width=8).grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(g3, text="检索后出现列表时用，优先于关键字匹配", foreground="#888").grid(row=1, column=2, sticky="w")
+
+        ttk.Label(g3, text="自定义提示词").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Entry(g3, textvariable=prompt_var).grid(row=2, column=1, sticky="ew", **pad)
+        ttk.Label(g3, text="逗号分隔，如：资产,asset", foreground="#888").grid(row=2, column=2, sticky="w")
+
+        ttk.Label(g3, text="盲发延迟(秒)").grid(row=3, column=0, sticky="e", **pad)
+        ttk.Entry(g3, textvariable=delay_var, width=8).grid(row=3, column=1, sticky="w", **pad)
+        ttk.Label(g3, text="提示不明显时填 8，0=只按提示", foreground="#888").grid(row=3, column=2, sticky="w")
+
+        ttk.Separator(g3, orient="horizontal").grid(row=4, column=0, columnspan=3, sticky="ew", pady=8)
+
+        ttk.Label(g3, text="会话文件").grid(row=5, column=0, sticky="e", **pad)
+        ttk.Entry(g3, textvariable=session_var).grid(row=5, column=1, sticky="ew", **pad)
+        ttk.Button(g3, text="浏览", width=6, command=lambda: session_var.set(
+            filedialog.askopenfilename(filetypes=[("Xshell 会话", "*.xsh")]) or session_var.get()
+        )).grid(row=5, column=2, sticky="w", padx=4)
+
+        ttk.Label(g3, text="Xshell 路径").grid(row=6, column=0, sticky="e", **pad)
+        ttk.Entry(g3, textvariable=xshell_var).grid(row=6, column=1, sticky="ew", **pad)
+        ttk.Button(g3, text="浏览", width=6, command=lambda: xshell_var.set(
+            filedialog.askopenfilename(filetypes=[("可执行文件", "*.exe")]) or xshell_var.get()
+        )).grid(row=6, column=2, sticky="w", padx=4)
+
+        ttk.Checkbutton(g3, text="启用 TCP Keepalive（降低空闲断连概率）",
+                        variable=keep_var).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        ttk.Label(g3, text="日志目录").grid(row=8, column=0, sticky="e", **pad)
+        ttk.Entry(g3, textvariable=logdir_var).grid(row=8, column=1, sticky="ew", **pad)
+        ttk.Button(g3, text="浏览", width=6, command=lambda: logdir_var.set(
+            filedialog.askdirectory() or logdir_var.get()
+        )).grid(row=8, column=2, sticky="w", padx=4)
+        ttk.Label(g3, text="留空 = %TEMP%\\BastionLogin", foreground="#888").grid(
+            row=9, column=1, columnspan=2, sticky="w")
+
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=12, pady=10)
+        ttk.Button(bar, text="取消", width=10, command=win.destroy).pack(side="right", padx=6)
+        ttk.Button(bar, text="保存", width=12, command=lambda: on_save()).pack(side="right")
+
+        def on_save():
+            raw = secret_var.get().strip()
+            sec = raw.replace(" ", "")
+            if raw.lower().startswith("otpauth://"):
+                try:
+                    info = parse_otpauth_uri(raw)
+                except Exception as exc:
+                    messagebox.showerror("链接解析失败", "%s\n\n请确认粘贴的是完整的 otpauth:// 链接。" % exc)
+                    return
+                if info["type"] != "totp":
+                    messagebox.showerror(
+                        "不支持的令牌类型",
+                        "该链接是 %s（计数器型），本工具只支持 TOTP（时间型）。\n"
+                        "计数器型令牌每次使用都会前进一格，无法按时间推算。" % info["type"].upper())
+                    return
+                sec = info["secret"]
+                digits_var.set(str(info["digits"]))
+                period_var.set(str(info["period"]))
+                algo_var.set(info["algo"])
+                secret_var.set(sec)
+                messagebox.showinfo(
+                    "已解析链接",
+                    "标签：%s\n位数：%d\n周期：%ds\n算法：%s\n密钥长度：%d"
+                    % (info["label"] or "(无)", info["digits"], info["period"],
+                       info["algo"], len(sec)))
+            if sec:
+                try:
+                    b32decode(sec)
+                except Exception:
+                    messagebox.showerror("格式错误", "TOTP 种子不是合法的 base32 字符串。\n常见形态：JBSWY3DPEHPK3PXP")
+                    return
+
+            if sec:
+                cfg["secret_enc"] = dpapi_encrypt(sec)
+                cfg["secret_portable"] = portable_encrypt(sec)
+            else:
+                cfg["secret_enc"] = ""
+                cfg["secret_portable"] = ""
+            cfg["digits"] = int(digits_var.get())
+            cfg["period"] = int(period_var.get())
+            cfg["algo"] = algo_var.get()
+            cfg["host"] = host_var.get().strip()
+            cfg["port"] = port_var.get().strip()
+            cfg["username"] = user_var.get().strip()
+            pwd = pwd_var.get()
+            cfg["password_enc"] = dpapi_encrypt(pwd) if pwd else ""
+            webpwd = webpwd_var.get()
+            cfg["web_password_enc"] = dpapi_encrypt(webpwd) if webpwd else ""
+            cfg["web_browser"] = browser_values.get(browser_var.get(), "auto")
+            cfg["ssh_fill_password"] = bool(fill_pwd_var.get())
+            cfg["session"] = session_var.get().strip()
+            cfg["xshell"] = xshell_var.get().strip()
+            cfg["auto_asset"] = asset_var.get().strip()
+            cfg["auto_asset_pick"] = pick_var.get().strip()
+            cfg["asset_prompt"] = prompt_var.get().strip()
+            try:
+                cfg["asset_delay"] = max(0, int(float(delay_var.get().strip() or 0)))
+            except Exception:
+                cfg["asset_delay"] = 0
+            cfg["tcp_keepalive"] = bool(keep_var.get())
+            cfg["log_dir"] = logdir_var.get().strip()
+            try:
+                save_config(cfg)
+            except Exception as exc:
+                messagebox.showerror("保存失败", "无法写入配置：%r" % (exc,))
+                return
+            set_log_dir(cfg)
+            log_var.set("日志：%s" % log_path())
+            refresh_code()
+            refresh_account()
+            win.destroy()
+            status_var.set("设置已保存")
+    def diagnose_target():
+        exe = os.path.join(BASE_DIR, "BastionDiagnose.exe")
+        if getattr(sys, "frozen", False):
+            return exe if os.path.isfile(exe) else ""
+        return os.path.join(BASE_DIR, "诊断验证码.bat")
+
+    def on_diagnose():
+        target = diagnose_target()
+        if not target or not os.path.isfile(target):
+            messagebox.showinfo("诊断工具缺失", "请把 BastionDiagnose.exe 放在与主程序相同的目录。")
+            return
+        try:
+            os.startfile(target)
+        except Exception as exc:
+            messagebox.showerror("无法启动诊断", "%r" % (exc,))
+
+    def on_web_login():
+        status_var.set("正在拉起网页登录…")
+        root.update_idletasks()
+        status_var.set(start_web_login(cfg))
+
+    ttk.Button(btn_frame, text="Xshell 登录", width=12, command=on_login).pack(side=tk.LEFT, padx=5)
+    ttk.Label(btn_frame, text="会话数").pack(side=tk.LEFT, padx=(8, 2))
+    ttk.Combobox(btn_frame, textvariable=session_count_var, values=["1", "2", "3", "4"],
+                 width=3, state="readonly").pack(side=tk.LEFT)
+    ttk.Button(btn_frame, text="网页登录", width=10, command=on_web_login).pack(side=tk.LEFT, padx=(12, 5))
+
+    ttk.Button(btn_frame2, text="验证码自检", width=11, command=on_test).pack(side=tk.LEFT, padx=5)
+    ttk.Button(btn_frame2, text="诊断", width=7, command=on_diagnose).pack(side=tk.LEFT, padx=5)
+    ttk.Button(btn_frame2, text="设置", width=7, command=on_settings).pack(side=tk.LEFT, padx=5)
+
+    status_label = ttk.Label(root, textvariable=status_var, style="Status.TLabel",
+                             wraplength=int(460 * scale), justify="center")
+    status_label.pack(pady=12)
+
+    def on_resize(event):
+        if event.widget is root:
+            status_label.configure(wraplength=max(300, event.width - int(60 * scale)))
+
+    root.bind("<Configure>", on_resize)
+    log_var = tk.StringVar(value="日志：%s" % log_path())
+    ttk.Label(root, textvariable=log_var, font=("Microsoft YaHei UI", 7),
+              foreground="#999").pack(side=tk.BOTTOM, pady=4)
+
+    def tick():
+        if root.winfo_exists():
+            refresh_code()
+            root.after(1000, tick)
+
+    tick()
+
+    def on_close():
+        stop_feeders()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    if not get_secret(cfg):
+        root.after(300, on_settings)
+    root.mainloop()
+
+
+# --------------------------------------------------------------------------
+# 自检
+# --------------------------------------------------------------------------
+def selftest():
+    if sys.stdout is None:
+        ensure_tmp()
+        sys.stdout = open(os.path.join(TMP_DIR, "selftest.log"), "w", encoding="utf-8")
+    print("== 配置项自检 ==")
+    algo_ok = "SHA224" in ALGO_CHOICES and "MD5" in ALGO_CHOICES
+    print("  算法选项                     %s  %s"
+          % (",".join(ALGO_CHOICES), "PASS" if algo_ok else "FAIL"))
+
+    print("== TOTP 自检（RFC 6238 官方测试向量）==")
+    secret_ascii = "12345678901234567890"
+    secret_b32 = base64.b32encode(secret_ascii.encode()).decode()
+    print("seed(base32) =", secret_b32)
+    vectors = [(59, "94287082"), (1111111109, "07081804"), (1234567890, "89005924")]
+    ok_all = algo_ok
+    for ts, expect in vectors:
+        counter = ts // 30
+        digest = hmac.new(secret_ascii.encode(), struct.pack(">Q", counter), hashlib.sha1).digest()
+        off = digest[-1] & 0x0F
+        code = ((digest[off] & 0x7F) << 24 | (digest[off + 1] & 0xFF) << 16
+                | (digest[off + 2] & 0xFF) << 8 | (digest[off + 3] & 0xFF)) % (10 ** 8)
+        got = str(code).zfill(8)
+        flag = "PASS" if got == expect else "FAIL"
+        if got != expect:
+            ok_all = False
+        print("  t=%-12s expect=%s got=%s  %s" % (ts, expect, got, flag))
+
+    print("== DPAPI 往返自检 ==")
+    try:
+        probe = "SELFTEST-种子-验证-123456"
+        enc = dpapi_encrypt(probe)
+        dec = dpapi_decrypt(enc)
+        print("  encrypt->%d chars, decrypt match=%s" % (len(enc), dec == probe))
+        ok_all = ok_all and dec == probe
+    except Exception as exc:
+        print("  FAIL %r" % (exc,))
+        ok_all = False
+
+    print("== 可移植种子自检 ==")
+    try:
+        probe = "SELFTEST-portable-123456"
+        blob = portable_encrypt(probe)
+        dec = portable_decrypt(blob)
+        print("  ChaCha20+HMAC 往返           %s" % ("PASS" if dec == probe else "FAIL"))
+        ok_all = ok_all and dec == probe
+
+        raw = bytearray(base64.b64decode(blob[3:]))
+        raw[13] ^= 0x01
+        tampered = "P1:" + base64.b64encode(bytes(raw)).decode("ascii")
+        try:
+            portable_decrypt(tampered)
+            print("  篡改检测                     FAIL（未抛异常）")
+            ok_all = False
+        except Exception:
+            print("  篡改检测                     PASS")
+
+        _SECRET_CACHE["token"] = None
+        got = get_secret({"secret_enc": "", "secret_portable": blob})
+        print("  模拟换机（仅可移植副本）     %s" % ("PASS" if got == probe else "FAIL"))
+        ok_all = ok_all and got == probe
+    except Exception as exc:
+        print("  FAIL %r" % (exc,))
+        ok_all = False
+
+    print("== 会话注入自检 ==")
+    cfg = load_config()
+    # 用固定测试配置，避免用户真实配置（账号/口令）影响断言
+    patch_cfg = {
+        "username": "", "host": "", "port": "", "password_enc": "",
+        "ssh_fill_password": False, "tcp_keepalive": False,
+    }
+
+    def check_patch(name, content, with_auth=True):
+        nonlocal ok_all
+        ensure_tmp()
+        src_path = os.path.join(TMP_DIR, "selftest_src.xsh")
+        dst_path = os.path.join(TMP_DIR, "selftest_dst.xsh")
+        with open(src_path, "wb") as f:
+            f.write(b"\xff\xfe" + content.encode("utf-16-le"))
+        patch_session(src_path, dst_path, SCRIPT_PATH, patch_cfg)
+        with open(dst_path, "rb") as f:
+            text = f.read().decode("utf-16-le")
+        checks = {
+            "UseInitScript=1": "UseInitScript=1" in text,
+            "ScriptPath 指向脚本": SCRIPT_PATH in text,
+            "UseExpectSend=0": "UseExpectSend=0" in text,
+        }
+        if with_auth:
+            checks["原有用户名保留"] = "UserName=selftest" in text
+            checks["原有密码保留"] = "Password=keepme" in text
+        for key, value in checks.items():
+            print("  [%s] %-22s %s" % (name, key, "PASS" if value else "FAIL"))
+            ok_all = ok_all and value
+        os.remove(src_path)
+        os.remove(dst_path)
+
+    check_patch("缺键会话", (
+        "[CONNECTION]\r\nProtocol=SSH\r\n"
+        "[CONNECTION:AUTHENTICATION]\r\nUserName=selftest\r\nPassword=keepme\r\n"
+        "[CONNECTION:SSH]\r\nPort=22\r\n"))
+    check_patch("缺段会话", (
+        "[CONNECTION]\r\nProtocol=SSH\r\n"
+        "[CONNECTION:SSH]\r\nPort=22\r\n"), with_auth=False)
+
+    print("== 会话账号读取自检 ==")
+    ensure_tmp()
+    probe_path = os.path.join(TMP_DIR, "selftest_account.xsh")
+    with open(probe_path, "wb") as f:
+        f.write(b"\xff\xfe" + (
+            "[CONNECTION:AUTHENTICATION]\r\nUserName=selftest_user\r\nPassword=x\r\n"
+            "[CONNECTION:SSH]\r\nUserName=wrong_section\r\n").encode("utf-16-le"))
+    got = read_session_account(probe_path)
+    print("  读取 UserName                 %s (%s)" % ("PASS" if got == "selftest_user" else "FAIL", got))
+    ok_all = ok_all and got == "selftest_user"
+    os.remove(probe_path)
+
+    print("== 帐号/资产提示匹配自检 ==")
+    try:
+        import xshell_otp
+
+        pending = [
+            ("account", "1", xshell_otp.MARK_ACCOUNT),
+            ("asset", "141", xshell_otp.MARK_ASSET_SEARCH),
+            ("asset_pick", "2", xshell_otp.MARK_ASSET_PICK),
+        ]
+        cases = [
+            ("请选择登录帐号：\n1. default\n2. linuxAdmin", 0),
+            ("请输入资产编号或关键字进行检索：", 1),
+            ("请选择资产：\n1. 192.0.2.141\n2. 192.0.2.142", 2),
+            ("root@bastion-host:~# ", None),
+        ]
+        for text, expect in cases:
+            got = xshell_otp._pick_action(text, pending)
+            label = text.splitlines()[0][:22]
+            print("  %-24s expect=%-4s got=%-4s %s"
+                  % (label, expect, got, "PASS" if got == expect else "FAIL"))
+            ok_all = ok_all and got == expect
+
+        shell_cases = [
+            ("root@bastion-host:~# ", True),
+            ("user@host:/opt$ ", True),
+            ("请选择资产序号: ", False),
+        ]
+        for text, expect in shell_cases:
+            got_shell = xshell_otp._at_shell_prompt(text)
+            print("  shell 识别 %-16s expect=%-5s got=%-5s %s"
+                  % (repr(text[:14]), expect, got_shell, "PASS" if got_shell == expect else "FAIL"))
+            ok_all = ok_all and got_shell == expect
+    except Exception as exc:
+        print("  FAIL %r" % (exc,))
+        ok_all = False
+
+    print("== 目标资产列表自检 ==")
+    try:
+        import xshell_otp
+
+        menu = (
+            "已选择：未分类资产\n目标资产列表\n"
+            "序号: IP 地址                                  名称(说明) *\n"
+            "   1: 192.0.2.141                              centos6.5_x64_test_server\n"
+            "   2: 192.0.2.93                               ubuntu_x64_test_server\n"
+            "请选择目标资产：")
+        list_cases = [
+            ("192.0.2.141", "1"),
+            ("192.0.2.93", "2"),
+            ("141", "1"),
+            ("999", ""),
+        ]
+        for keyword, expect in list_cases:
+            got = xshell_otp._pick_from_list(menu, keyword)
+            print("  列表匹配 %-12s expect=%-3s got=%-3s %s"
+                  % (keyword, repr(expect), repr(got), "PASS" if got == expect else "FAIL"))
+            ok_all = ok_all and got == expect
+
+        pending_list = [("asset_list", "", xshell_otp.MARK_TARGET_LIST)]
+        got_idx = xshell_otp._pick_action(menu, pending_list)
+        print("  目标资产提示识别              %s" % ("PASS" if got_idx == 0 else "FAIL"))
+        ok_all = ok_all and got_idx == 0
+
+        ensure_tmp()
+        asset_path = os.path.join(TMP_DIR, "asset.txt")
+        saved_asset = None
+        if os.path.isfile(asset_path):
+            with open(asset_path, "r", encoding="utf-8") as f:
+                saved_asset = f.read()
+            os.remove(asset_path)
+        hint_path = os.path.join(TMP_DIR, "session_hint.txt")
+        with open(hint_path, "w", encoding="utf-8") as f:
+            f.write("堡垒141")
+        hint_keyword = xshell_otp._keyword()
+        print("  会话名推断关键字 %-8s %s"
+              % (hint_keyword, "PASS" if hint_keyword == "141" else "FAIL"))
+        ok_all = ok_all and hint_keyword == "141"
+        os.remove(hint_path)
+        if saved_asset is not None:
+            with open(asset_path, "w", encoding="utf-8") as f:
+                f.write(saved_asset)
+
+        num_ok = xshell_otp._is_pick_number("1") and not xshell_otp._is_pick_number("192.0.2.141")
+        print("  纯数字/关键字区分             %s" % ("PASS" if num_ok else "FAIL"))
+        ok_all = ok_all and num_ok
+    except Exception as exc:
+        print("  FAIL %r" % (exc,))
+        ok_all = False
+
+    print("== 路径探测自检（找不到不算失败）==")
+    sess = find_session(cfg.get("session") or "")
+    xsh = find_xshell(cfg.get("xshell") or "")
+    print("  会话文件: %s" % (sess or "(未找到，需在设置里指定)"))
+    print("  Xshell  : %s" % (xsh or "(未找到，需在设置里指定)"))
+
+    print("\n结果：", "全部通过" if ok_all else "存在失败项")
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    ensure_tmp()
+    if "--web-login" in sys.argv:
+        import web_login
+
+        sys.exit(web_login.main())
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    run_gui()
