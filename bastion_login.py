@@ -1112,6 +1112,132 @@ def start_web_login(cfg: dict) -> str:
         return "拉起网页登录失败：%s" % exc
 
 
+# --------------------------------------------------------------------------
+# WinSCP 保活（堡垒机网页拉起的临时会话只继承「默认设置」）
+#
+# 堡垒机用命令行临时会话启动 WinSCP，不加载任何已保存会话，只继承默认设置。
+# 保活必须写进默认设置，且 WinSCP 退出时会把内存配置整体回写注册表，
+# 因此必须在 WinSCP 未运行时写入。
+# --------------------------------------------------------------------------
+WINSCP_SESSIONS_KEY = r"Software\Martin Prikryl\WinSCP 2\Sessions"
+WINSCP_PING_TYPE = "Null"      # WinSCP 内建枚举 "Off;Null;Dummy"
+WINSCP_PING_INTERVAL = 30
+
+
+def winscp_pids():
+    """返回正在运行的 WinSCP 进程号列表。"""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq WinSCP.exe", "/NH", "/FO", "CSV"],
+            capture_output=True, encoding="gbk", errors="replace", timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        pids = []
+        for line in (out.stdout or "").splitlines():
+            parts = [p.strip('"') for p in line.replace('","', "\x00").split("\x00")]
+            if len(parts) >= 2 and parts[0].strip('"').lower() == "winscp.exe":
+                pid = parts[1].strip('"')
+                if pid.isdigit():
+                    pids.append(pid)
+        return pids
+    except Exception:
+        return []
+
+
+def _winscp_targets():
+    """列出需要写保活的项：默认设置 + 所有已保存会话。"""
+    import winreg
+
+    targets = []
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINSCP_SESSIONS_KEY) as root:
+        for i in range(winreg.QueryInfoKey(root)[0]):
+            name = winreg.EnumKey(root, i)
+            try:
+                with winreg.OpenKey(root, name) as sub:
+                    names = {winreg.EnumValue(sub, j)[0]
+                             for j in range(winreg.QueryInfoKey(sub)[1])}
+            except Exception:
+                continue
+            if name.lower().startswith("default") or "HostName" in names:
+                targets.append(name)
+    return targets
+
+
+def winscp_keepalive_state() -> str:
+    """读取默认设置的保活状态，用于界面展示。"""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINSCP_SESSIONS_KEY) as root:
+            name = None
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                candidate = winreg.EnumKey(root, i)
+                if candidate.lower().startswith("default"):
+                    name = candidate
+                    break
+            if name is None:
+                return "未找到默认设置"
+            with winreg.OpenKey(root, name) as sub:
+                vals = {winreg.EnumValue(sub, j)[0]: winreg.EnumValue(sub, j)[1]
+                        for j in range(winreg.QueryInfoKey(sub)[1])}
+    except Exception:
+        return "未检测到 WinSCP"
+    if vals.get("PingType") == WINSCP_PING_TYPE and vals.get("PingInterval") == WINSCP_PING_INTERVAL:
+        return "已启用（%s / %d 秒）" % (WINSCP_PING_TYPE, WINSCP_PING_INTERVAL)
+    return "未启用"
+
+
+def apply_winscp_keepalive():
+    """把保活写入默认设置与所有会话并回读校验，返回 (成功, 说明)。"""
+    import winreg
+
+    try:
+        targets = _winscp_targets()
+    except FileNotFoundError:
+        return False, "本机未检测到 WinSCP 配置，请确认已安装 WinSCP 并保存过会话。"
+    except Exception as exc:
+        return False, "读取 WinSCP 配置失败：%r" % (exc,)
+    if not targets:
+        return False, "WinSCP 没有可处理的配置项。"
+
+    written = []
+    failed = []
+    for name in targets:
+        path = WINSCP_SESSIONS_KEY + "\\" + name
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, "PingType", 0, winreg.REG_SZ, WINSCP_PING_TYPE)
+                winreg.SetValueEx(key, "PingInterval", 0, winreg.REG_DWORD, WINSCP_PING_INTERVAL)
+            written.append(name)
+        except Exception as exc:
+            failed.append("%s(%r)" % (name, exc))
+
+    bad = []
+    for name in written:
+        path = WINSCP_SESSIONS_KEY + "\\" + name
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                ping_type = winreg.QueryValueEx(key, "PingType")[0]
+                ping_interval = winreg.QueryValueEx(key, "PingInterval")[0]
+            if ping_type != WINSCP_PING_TYPE or ping_interval != WINSCP_PING_INTERVAL:
+                bad.append(name)
+        except Exception:
+            bad.append(name)
+
+    if bad or failed:
+        detail = []
+        if failed:
+            detail.append("写入失败：%s" % ", ".join(failed))
+        if bad:
+            detail.append("回读不一致：%s" % ", ".join(bad))
+        return False, "；".join(detail)
+
+    log("WinSCP 保活已设置：%d 项，PingType=%s PingInterval=%d"
+        % (len(written), WINSCP_PING_TYPE, WINSCP_PING_INTERVAL))
+    return True, "已写入 %d 项（默认设置 + 已保存会话）\nPingType=%s，PingInterval=%d 秒" % (
+        len(written), WINSCP_PING_TYPE, WINSCP_PING_INTERVAL)
+
+
 def _make_slot_script(index: int, delay: int) -> str:
     """为每个会话生成独立脚本副本，写入会话序号与延迟，避免并发抢同一个验证码。"""
     with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
@@ -1792,15 +1918,47 @@ def run_gui():
         root.update_idletasks()
         status_var.set(start_web_login(cfg))
 
+    def on_winscp_keepalive():
+        pids = winscp_pids()
+        if pids:
+            if not messagebox.askyesno(
+                    "需要先关闭 WinSCP",
+                    "检测到 %d 个 WinSCP 正在运行。\n\n"
+                    "WinSCP 会把配置读进内存，退出时整体回写注册表，\n"
+                    "运行期间写入会被覆盖，等于没设置。\n\n"
+                    "是否现在结束这些 WinSCP 进程并继续？" % len(pids)):
+                status_var.set("已取消：请先关闭 WinSCP 再点一次")
+                return
+            for pid in pids:
+                subprocess.run(["taskkill", "/PID", pid, "/T", "/F"],
+                               capture_output=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            time.sleep(2.5)
+            if winscp_pids():
+                messagebox.showwarning("仍有关闭失败的进程",
+                                       "部分 WinSCP 进程未能结束，请手动关闭后重试。")
+                return
+        ok, detail = apply_winscp_keepalive()
+        if ok:
+            status_var.set("WinSCP 保活：%s" % winscp_keepalive_state())
+            messagebox.showinfo(
+                "WinSCP 保活已设置",
+                detail + "\n\n"
+                "从网页堡垒机重新拉起 WinSCP 即可生效，之后长时间不操作不会再被断开。")
+        else:
+            status_var.set("WinSCP 保活设置失败")
+            messagebox.showerror("WinSCP 保活设置失败", detail)
+
     ttk.Button(btn_frame, text="Xshell 登录", width=12, command=on_login).pack(side=tk.LEFT, padx=5)
     ttk.Label(btn_frame, text="会话数").pack(side=tk.LEFT, padx=(8, 2))
     ttk.Combobox(btn_frame, textvariable=session_count_var, values=["1", "2", "3", "4"],
                  width=3, state="readonly").pack(side=tk.LEFT)
     ttk.Button(btn_frame, text="网页登录", width=10, command=on_web_login).pack(side=tk.LEFT, padx=(12, 5))
 
-    ttk.Button(btn_frame2, text="验证码自检", width=11, command=on_test).pack(side=tk.LEFT, padx=5)
-    ttk.Button(btn_frame2, text="诊断", width=7, command=on_diagnose).pack(side=tk.LEFT, padx=5)
-    ttk.Button(btn_frame2, text="设置", width=7, command=on_settings).pack(side=tk.LEFT, padx=5)
+    ttk.Button(btn_frame2, text="验证码自检", width=11, command=on_test).pack(side=tk.LEFT, padx=4)
+    ttk.Button(btn_frame2, text="诊断", width=7, command=on_diagnose).pack(side=tk.LEFT, padx=4)
+    ttk.Button(btn_frame2, text="WinSCP保活", width=11, command=on_winscp_keepalive).pack(side=tk.LEFT, padx=4)
+    ttk.Button(btn_frame2, text="设置", width=7, command=on_settings).pack(side=tk.LEFT, padx=4)
 
     status_label = ttk.Label(root, textvariable=status_var, style="Status.TLabel",
                              wraplength=int(460 * scale), justify="center")

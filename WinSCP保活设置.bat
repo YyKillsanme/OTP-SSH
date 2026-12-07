@@ -2,4 +2,6 @@
 chcp 936 >nul
 setlocal
 cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0WinSCP保活设置.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0WinSCP保活设置.ps1" %*
+echo.
+pause
