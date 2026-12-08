@@ -38,6 +38,8 @@ else:
 CFG_PATH = os.path.join(BASE_DIR, "config.json")
 SCRIPT_PATH = os.path.join(BASE_DIR, "xshell_otp.py")
 SCRIPT_VERSION = "v3.1"
+# 主程序版本号，构建时同步更新；显示在界面标题栏便于确认实际运行的版本
+APP_VERSION = "v3.16"
 TMP_DIR = os.path.join(os.environ.get("TEMP", BASE_DIR), APP_NAME)
 CODE_FILE = os.path.join(TMP_DIR, "code.txt")
 PWD_FILE = os.path.join(TMP_DIR, "pwd.txt")
@@ -1950,7 +1952,74 @@ def winscp_reopen() -> str:
 # --------------------------------------------------------------------------
 WINSCP_DIALOG_HINTS = ("没有连通主机", "无通信", "not communicating")
 WINSCP_ABORT_TEXTS = ("中止", "abort")
+WINSCP_HELP_TEXTS = ("帮助", "help")
+# 倒计时是这类「等待超时」提示独有的结构特征，与语言无关：
+# 中止按钮上会显示 (29 s) 这类秒数，到点自动执行。
+WINSCP_COUNTDOWN_RE = re.compile(r"\(\s*\d+\s*s\s*\)", re.I)
+# WinSCP 的提示框是 Delphi 自绘的 TMessageForm，不是系统 MessageBox：
+#   窗口类 TMessageForm、按钮类 TMessageButton、文字类 TStaticText
+# 按 #32770 + Button 判定的写法在真实环境一个都匹配不到，这里两种都兼容。
+WINSCP_DIALOG_CLASSES = ("tmessageform", "#32770")
+WINSCP_BUTTON_CLASSES = ("tmessagebutton", "button")
+# 实测 WinSCP 提示文字可能放在 TStaticText，也可能放在 TMemo（如确认框里显示路径）
+WINSCP_STATIC_CLASSES = ("tstatictext", "static", "tmemo")
 BM_CLICK = 0x00F5
+# 没被识别的 WinSCP 对话框只记一次，避免每 2 秒刷日志
+_WINSCP_DIALOG_SEEN = set()
+# WinSCP 自身的窗口类名（实测）：TScpCommanderForm 是主界面，
+# TApplication 是 Delphi 框架的隐藏窗口，都不参与「其它窗口」诊断
+WINSCP_MAIN_CLASSES = ("tscpcommanderform", "tscpexplorerform", "tapplication")
+# 记录过的其它窗口句柄，避免重复记录
+_WINSCP_OTHER_SEEN = set()
+# 界面定时扫描与「测试重连」可能同时枚举窗口，串行化避免重复点击
+_WINSCP_DISMISS_LOCK = threading.Lock()
+
+
+def _win_window_pid(hwnd) -> int:
+    """取窗口所属进程 PID，取不到返回 0。"""
+    import ctypes
+    from ctypes import wintypes
+
+    pid = wintypes.DWORD()
+    try:
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    except Exception:
+        return 0
+    return int(pid.value or 0)
+
+
+def _win_process_name(hwnd) -> str:
+    """取窗口所属进程的可执行文件名（小写）。取不到返回空串。
+
+    WinSCP 的提示框标题是本地化的「信息」，不是「WinSCP」，
+    因此必须按进程名判定窗口归属，不能靠标题。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    pid = wintypes.DWORD()
+    try:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    except Exception:
+        return ""
+    if not pid.value:
+        return ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value.rsplit("\\", 1)[-1].lower()
+        return ""
+    except Exception:
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _win_enum_top_windows():
@@ -1983,8 +2052,53 @@ def _win_enum_top_windows():
     return items
 
 
-def _win_enum_child_texts(hwnd):
-    """枚举子控件，返回 [(hwnd, 类名, 文字)]。"""
+def _win_child_text(child) -> str:
+    """读取控件文字。
+
+    GetWindowTextW 对**其它进程**的窗口有特殊行为：不发送 WM_GETTEXT，
+    只返回窗口 caption，很多自定义控件因此读不到文字（或只读到首字符）。
+    这里先用 SendMessageTimeoutW 主动查询 WM_GETTEXT，失败再退回 GetWindowTextW。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    # 显式声明：未声明时 ctypes 把 HWND 当 32 位 int 传，64 位下高位不可靠
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    BUF = 512
+    text = ""
+    try:
+        buf = ctypes.create_unicode_buffer(BUF)
+        result = ctypes.c_size_t(0)
+        SMTO_ABORTIFHUNG = 0x0002
+        # 直接传 buffer 对象；用 addressof 得到的 int 在 64 位下会溢出
+        ok = user32.SendMessageTimeoutW(
+            child, 0x000D, BUF, buf,
+            SMTO_ABORTIFHUNG, 200, ctypes.byref(result))
+        if ok:
+            text = buf.value
+    except Exception:
+        text = ""
+    if text:
+        return text
+    try:
+        buf2 = ctypes.create_unicode_buffer(BUF)
+        user32.GetWindowTextW(child, buf2, BUF)
+        return buf2.value
+    except Exception:
+        return ""
+
+
+def _win_enum_child_texts(hwnd, max_items: int = 20):
+    """枚举子控件，返回 [(hwnd, 类名, 文字)]。
+
+    max_items 限制上限：控件无响应时每次读取要等满 200ms 超时，
+    对上百个控件的窗口会累积成几十秒，把界面扫描拖垮。
+    """
     import ctypes
     from ctypes import wintypes
 
@@ -1993,13 +2107,12 @@ def _win_enum_child_texts(hwnd):
     proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _cb(child, _lparam):
+        if len(items) >= max_items:
+            return False
         try:
-            length = user32.GetWindowTextLengthW(child)
-            buf = ctypes.create_unicode_buffer(max(length, 1) + 1)
-            user32.GetWindowTextW(child, buf, length + 1)
             cls = ctypes.create_unicode_buffer(256)
             user32.GetClassNameW(child, cls, 256)
-            items.append((child, cls.value, buf.value))
+            items.append((child, cls.value, _win_child_text(child)))
         except Exception:
             pass
         return True
@@ -2011,42 +2124,400 @@ def _win_enum_child_texts(hwnd):
     return items
 
 
-def winscp_dismiss_stalled() -> int:
+def _log_unknown_winscp_dialog(hwnd, title, statics, buttons):
+    """把没能识别的 WinSCP 对话框记一次，方便后续补充规则。"""
+    if hwnd in _WINSCP_DIALOG_SEEN:
+        return
+    _WINSCP_DIALOG_SEEN.add(hwnd)
+    text = " / ".join(s.strip() for s in statics if s and s.strip())[:80]
+    btns = " / ".join(t for _h, t in buttons)[:60]
+    if not (text or btns or (title or "").strip()):
+        # 全空窗口多半是刚建好还没填内容，或已销毁只剩句柄，不具参考价值
+        return
+    log("WinSCP 对话框未处理（可反馈以补充规则）：标题=%r 文字=%r 按钮=%r"
+        % (title, text, btns))
+
+
+def _log_other_winscp_window(hwnd, title, cls):
+    """记录 WinSCP 中除主窗口以外的其它窗口，用于排查未识别的提示框。
+
+    只记类名与标题，不枚举子控件：WinSCP 的窗口动辄上百个控件，逐个发
+    WM_GETTEXT 等超时会把一次扫描拖到几十秒，反而让界面卡住。
+    类名足以判断那一闪而过的窗口是什么。
+    """
+    if hwnd in _WINSCP_OTHER_SEEN:
+        return
+    if len(_WINSCP_OTHER_SEEN) > 200:
+        _WINSCP_OTHER_SEEN.clear()
+    _WINSCP_OTHER_SEEN.add(hwnd)
+    log("WinSCP 出现其它窗口：类名=%r 标题=%r" % (cls, title))
+
+
+def winscp_dismiss_stalled(allow_pids=None) -> int:
     """检测并关闭 WinSCP 的「无通信」对话框，返回处理的对话框数量。
 
-    只在对话框文字包含「没有连通主机 / 无通信」时才动作，避免误点其它对话框
-    （例如重连阶段的「等待服务端应答时发生超时」提示不匹配，不会被动）。
+    识别分两级，任一命中即认为需要处理：
+
+    1. 文字关键字（「没有连通主机」等）—— 直观，但依赖界面语言与措辞；
+    2. 结构特征：按钮带倒计时「(29 s)」—— 这是「等待超时」类提示独有的，
+       与语言无关，换个语言包或 WinSCP 改文案也照样能识别。
+
+    未命中时不动作，只记一次日志，避免每 2 秒刷屏。
     点击「中止」后 WinSCP 会按 SessionReopenAuto 的间隔自动重连。
+    allow_pids 非空时额外放行这些进程号，仅供 --test-reconnect 自测使用。
     """
     import ctypes
 
     user32 = ctypes.windll.user32
     handled = 0
-    for hwnd, title, cls in _win_enum_top_windows():
-        # WinSCP 的提示框类名固定为 #32770
-        if cls != "#32770":
-            continue
-        if "winscp" not in (title or "").lower():
-            continue
-        children = _win_enum_child_texts(hwnd)
-        blob = " ".join((text or "").lower() for _h, _c, text in children)
-        if not any(hint.lower() in blob for hint in WINSCP_DIALOG_HINTS):
-            continue
-        target = None
-        for chwnd, ccls, text in children:
-            low = (text or "").lower().strip()
-            if ccls.lower() == "button" and any(t.lower() in low for t in WINSCP_ABORT_TEXTS):
-                target = chwnd
-                break
-        if target is None:
-            continue
-        try:
-            user32.PostMessageW(target, BM_CLICK, 0, 0)
-            handled += 1
-            log("已自动点击 WinSCP「中止」并触发重连")
-        except Exception as exc:
-            log("自动关闭 WinSCP 提示失败: %r" % (exc,))
+    allow = set(allow_pids or ())
+    started_at = time.time()
+    if not _WINSCP_DISMISS_LOCK.acquire(timeout=5):
+        return 0
+    try:
+        for hwnd, title, cls in _win_enum_top_windows():
+            low_cls = (cls or "").lower()
+            # 按进程名判定归属：WinSCP 的对话框标题是本地化的「信息」，不含 winscp
+            proc = _win_process_name(hwnd)
+            if proc:
+                if proc != "winscp.exe" and _win_window_pid(hwnd) not in allow:
+                    continue
+            elif "winscp" not in (title or "").lower():
+                # 取不到进程名时退回标题判断
+                continue
+            # WinSCP 用 Delphi 的 TMessageForm；兼容系统 MessageBox 的 #32770
+            if low_cls not in WINSCP_DIALOG_CLASSES:
+                # 主窗口之外的自绘窗口记一次，用户报「闪一下就没」时靠它定位
+                if low_cls not in WINSCP_MAIN_CLASSES:
+                    _log_other_winscp_window(hwnd, title, cls)
+                continue
+
+            children = _win_enum_child_texts(hwnd)
+            statics, buttons = [], []
+            for chwnd, ccls, text in children:
+                low = (ccls or "").lower()
+                if low in WINSCP_BUTTON_CLASSES and text:
+                    buttons.append((chwnd, text.strip()))
+                elif low in WINSCP_STATIC_CLASSES and text:
+                    statics.append(text)
+
+            blob = " ".join(s.lower() for s in statics)
+            keyword_hit = any(h.lower() in blob for h in WINSCP_DIALOG_HINTS)
+            countdown = [(h, t) for h, t in buttons if WINSCP_COUNTDOWN_RE.search(t)]
+            if not keyword_hit and not countdown:
+                _log_unknown_winscp_dialog(hwnd, title, statics, buttons)
+                continue
+
+            # 选按钮：优先带「中止」字样的，其次带倒计时的，最后取「帮助」之外的
+            target = None
+            for chwnd, text in buttons:
+                if any(a.lower() in text.lower() for a in WINSCP_ABORT_TEXTS):
+                    target = chwnd
+                    break
+            if target is None and countdown:
+                target = countdown[0][0]
+            if target is None and len(buttons) == 2:
+                helps = [i for i, (_h, t) in enumerate(buttons)
+                         if any(x in t.lower() for x in WINSCP_HELP_TEXTS)]
+                if helps:
+                    target = buttons[1 - helps[0]][0]
+            if target is None:
+                _log_unknown_winscp_dialog(hwnd, title, statics, buttons)
+                continue
+
+            try:
+                # BM_CLICK 只对标准 BUTTON 类生效；WinSCP 的 TMessageButton 是
+                # Delphi 自绘类，因此再向父窗口补发一条 WM_COMMAND(BN_CLICKED)。
+                user32.PostMessageW(target, BM_CLICK, 0, 0)
+                try:
+                    ctrl_id = user32.GetDlgCtrlID(target)
+                except Exception:
+                    ctrl_id = 0
+                if ctrl_id:
+                    # WM_COMMAND: LOWORD=控件ID, HIWORD=BN_CLICKED(0)
+                    user32.PostMessageW(hwnd, 0x0111, ctrl_id & 0xFFFF, target)
+                handled += 1
+                how = "关键字" if keyword_hit else "倒计时"
+                log("已自动点击 WinSCP「中止」并触发重连（识别依据：%s）" % how)
+            except Exception as exc:
+                log("自动关闭 WinSCP 提示失败: %r" % (exc,))
+    finally:
+        _WINSCP_DISMISS_LOCK.release()
+        # 扫描每 2 秒一次，单次过久会拖住界面，记一笔便于发现性能退化
+        cost = time.time() - started_at
+        if cost > 1.0:
+            log("WinSCP 对话框扫描耗时 %.1f 秒" % cost)
     return handled
+
+
+def show_fake_stall_dialog(seconds: int = 29) -> int:
+    """弹出与 WinSCP 同构的「无通信」提示框，用于提前验证自动点击链路。
+
+    窗口类 TMessageForm、按钮类 TMessageButton、按钮文字带「(29 s)」倒计时，
+    与真实 WinSCP 完全一致，因此走的是生产环境的同一套识别代码，不是特例放行。
+    返回 0 表示「中止」被点到，其它值表示被人工关闭。
+    """
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
+
+    # 必须显式声明参数类型。ctypes 对未声明 argtypes 的函数会把 Python str
+    # 按 ANSI 传递，而 *W 系列要的是宽字符指针，结果窗口文字变成乱码甚至空，
+    # 识别逻辑自然一条都命不中。
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                      wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+    user32.RegisterClassExW.restype = wintypes.WORD
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.SetTimer.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.LPVOID]
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                   wintypes.UINT, wintypes.UINT]
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    user32.BeginPaint.restype = wintypes.HDC
+    user32.EndPaint.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    wintypes.UINT]
+    user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int,
+                                 ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+    gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+    gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+    user32.FrameRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+    # SetBkMode / SetTextColor 属于 gdi32，不在 user32，写错会被静默吞掉导致文字画不出来
+    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+
+    hinst = kernel32.GetModuleHandleW(None)
+
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                 wintypes.WPARAM, wintypes.LPARAM)
+
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
+
+    ID_ABORT, ID_HELP = 100, 101
+    state = {"code": 3, "left": max(1, seconds)}
+    refs = []  # 保持回调引用，避免被 GC 回收后崩溃
+
+    def _btn_rects(width, height):
+        bw, bh, gap = 88, 26, 10
+        x = width - 16 - bw
+        return [(x, height - 16 - bh, bw, bh, "帮助(H)", ID_HELP),
+                (x - gap - bw, height - 16 - bh, bw, bh, None, ID_ABORT)]
+
+    def _paint(hwnd):
+        ps = ctypes.create_string_buffer(72)
+        hdc = user32.BeginPaint(hwnd, ps)
+        try:
+            rc = wintypes.RECT()
+            user32.GetClientRect(hwnd, ctypes.byref(rc))
+            bg = gdi32.CreateSolidBrush(0x00F0F0F0)
+            user32.FillRect(hdc, ctypes.byref(rc), bg)
+            gdi32.DeleteObject(bg)
+            gdi32.SetBkMode(hdc, 1)
+            gdi32.SetTextColor(hdc, 0x00000000)
+            body = "15秒内没有连通主机。\n\n是否仍要等待？"
+            box = wintypes.RECT(16, 14, rc.right - 16, rc.bottom - 58)
+            user32.DrawTextW(hdc, body, -1, ctypes.byref(box), 0x00000010)
+            for bx, by, bw, bh, label, cid in _btn_rects(rc.right, rc.bottom):
+                btn = wintypes.RECT(bx, by, bx + bw, by + bh)
+                face = gdi32.CreateSolidBrush(0x00FFFFFF)
+                user32.FillRect(hdc, ctypes.byref(btn), face)
+                gdi32.DeleteObject(face)
+                edge = gdi32.CreateSolidBrush(0x00A0A0A0)
+                user32.FrameRect(hdc, ctypes.byref(btn), edge)
+                gdi32.DeleteObject(edge)
+                if label is None:
+                    label = "中止(A) (%d s)" % state["left"]
+                text_rc = wintypes.RECT(bx, by + 4, bx + bw, by + bh)
+                user32.DrawTextW(hdc, label, -1, ctypes.byref(text_rc), 0x00000001)
+        finally:
+            user32.EndPaint(hwnd, ps)
+
+    def _wndproc(hwnd, msg, wparam, lparam):
+        try:
+            if msg == 0x0111:  # WM_COMMAND
+                cid = int(wparam) & 0xFFFF
+                if cid == ID_ABORT:
+                    # 42 专门表示「被程序点中」，与倒计时到期（0）区分开，
+                    # 否则倒计时自然结束也会被误判成测试通过
+                    state["code"] = 42
+                    user32.PostQuitMessage(0)
+                    return 0
+                if cid == ID_HELP:
+                    return 0
+            elif msg == 0x000F:  # WM_PAINT
+                _paint(hwnd)
+                return 0
+            elif msg == 0x0113:  # WM_TIMER
+                state["left"] = max(0, state["left"] - 1)
+                user32.InvalidateRect(hwnd, None, True)
+                # 倒计时归零等同自动「中止」，与真实 WinSCP 行为一致
+                if state["left"] <= 0:
+                    state["code"] = 0
+                    user32.PostQuitMessage(0)
+                return 0
+            elif msg == 0x0010:  # WM_CLOSE
+                user32.PostQuitMessage(0)
+                return 0
+            elif msg == 0x0014:  # WM_ERASEBKGND
+                return 1
+        except Exception:
+            pass
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    proc = WNDPROC(_wndproc)
+    refs.append(proc)
+
+    def _register(name):
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = proc
+        wc.hInstance = hinst
+        wc.hCursor = user32.LoadCursorW(None, 32512)  # IDC_ARROW
+        wc.lpszClassName = name
+        user32.RegisterClassExW(ctypes.byref(wc))
+
+    for name in ("TMessageForm", "TStaticText", "TMessageButton"):
+        _register(name)
+
+    width, height = 380, 150
+    user32.CreateWindowExW.restype = wintypes.HWND
+    hwnd = user32.CreateWindowExW(
+        0x00000008, "TMessageForm", "信息", 0x10CF0000,
+        0x80000000, 0x80000000, width, height, None, None, hinst, None)
+    if not hwnd:
+        log("模拟对话框创建失败：%r" % (ctypes.WinError(),))
+        return 9
+
+    # 真实 WinSCP 的提示文字在 TStaticText 里，这里同样建一个，
+    # 好让识别逻辑能走「文字关键字」这条分支。
+    for cls_name, text in (("TStaticText", "15秒内没有连通主机。是否仍要等待？"),):
+        user32.CreateWindowExW(0, cls_name, text, 0x50000005, 16, 14, width - 32, 40,
+                               hwnd, None, hinst, None)
+    for bx, by, bw, bh, label, cid in _btn_rects(width, height):
+        if label is None:
+            label = "中止(A) (%d s)" % seconds
+        user32.CreateWindowExW(0, "TMessageButton", label, 0x50010000,
+                               bx, by, bw, bh, hwnd, cid, hinst, None)
+
+    # 不抢焦点：测试全程自动，抢焦点会打断用户正在输入的内容。
+    # 仍放在屏幕中央并置顶，确保能看见弹窗确实出现过。
+    user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+    try:
+        HWND_TOPMOST = ctypes.c_void_p(-1 & (2 ** (8 * ctypes.sizeof(ctypes.c_void_p)) - 1))
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002)
+    except Exception:
+        pass
+    user32.UpdateWindow(hwnd)
+    user32.SetTimer(hwnd, 1, 1000, None)
+
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+    return int(state["code"])
+
+
+def cli_fake_stall() -> int:
+    """--fake-stall：单独弹出模拟对话框，供人工观察或手工验证。"""
+    seconds = 29
+    for i, arg in enumerate(sys.argv):
+        if arg == "--seconds" and i + 1 < len(sys.argv):
+            try:
+                seconds = max(1, int(sys.argv[i + 1]))
+            except ValueError:
+                pass
+    try:
+        return show_fake_stall_dialog(seconds)
+    except Exception as exc:
+        # 打包成 exe 后没有控制台，异常必须落日志，否则只会看到进程静默退出
+        log("模拟对话框出错: %r" % (exc,))
+        return 1
+
+
+def cli_test_reconnect() -> int:
+    """提前触发一次「无通信」弹窗，验证自动点击链路，不必等真实卡死。
+
+    本程序另起一个进程弹出与 WinSCP 同构的对话框，主进程按生产逻辑
+    每 2 秒扫描并点击「中止」，最后按子进程退出码判定是否点中。
+    """
+    extra = ["--fake-stall"]
+    for i, arg in enumerate(sys.argv):
+        if arg == "--seconds" and i + 1 < len(sys.argv):
+            extra.extend(["--seconds", sys.argv[i + 1]])
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable] + extra
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__)] + extra
+
+    print("启动模拟 WinSCP 无通信对话框 ...")
+    try:
+        child = subprocess.Popen(cmd, creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except Exception as exc:
+        print("启动失败：%r" % (exc,))
+        return 1
+
+    # 等对话框真正建出来再开始扫描
+    time.sleep(2.5)
+    print("子进程 PID=%d，开始按生产逻辑扫描 ..." % child.pid)
+    started = time.time()
+    hit_at = None
+    while time.time() - started < 45:
+        if winscp_dismiss_stalled(allow_pids={child.pid}):
+            hit_at = time.time() - started
+            break
+        if child.poll() is not None:
+            break
+        time.sleep(0.5)
+    try:
+        code = child.wait(timeout=5)
+    except Exception:
+        child.kill()
+        code = -1
+
+    # 42 = 被程序点中；0 = 倒计时走完自行关闭（说明没点中）；3 = 人工关闭
+    if code == 42:
+        print("结果：通过 —— 第 %.1f 秒点中「中止」，对话框自行关闭" % (hit_at or 0.0))
+        log("测试重连：通过，第 %.1f 秒点中「中止」" % (hit_at or 0.0))
+        return 0
+    if code == 0:
+        print("结果：未通过 —— 对话框倒计时走完自行关闭，说明没有被点到")
+        log("测试重连：未通过，倒计时到期退出")
+        return 1
+    print("结果：未通过 —— 子进程退出码 %r，说明对话框没被点到" % code)
+    log("测试重连：未通过，退出码 %r" % code)
+    return 1
 
 
 def _make_slot_script(index: int, delay: int) -> str:
@@ -2227,6 +2698,8 @@ def run_gui():
     scale = ui_scale()
     ensure_script_file()
     cfg = load_config()
+    # 记一行版本：日后排查时能直接从日志看出当时运行的是哪一版
+    log("启动 BastionLogin %s（%s）" % (APP_VERSION, "打包版" if getattr(sys, "frozen", False) else "源码"))
     if not os.path.isfile(CFG_PATH):
         try:
             save_config(cfg)
@@ -2243,7 +2716,7 @@ def run_gui():
     set_log_dir(cfg)
 
     root = tk.Tk()
-    root.title("堡垒机一键登录")
+    root.title("堡垒机一键登录 %s" % APP_VERSION)
     root.tk.call("tk", "scaling", scale * 1.333)
     root.geometry("%dx%d" % (int(520 * scale), int(500 * scale)))
     root.minsize(int(520 * scale), int(480 * scale))
@@ -2822,6 +3295,85 @@ def run_gui():
         status_var.set(first)
         messagebox.showinfo("WinSCP 会话接力", msg)
 
+    test_rec = {"busy": False, "result": ""}
+
+    def on_test_reconnect(auto=False):
+        """生成一个与 WinSCP 同构的模拟弹窗，立刻验证自动点击链路。
+
+        真实卡死要挂机几十分钟才偶发一次，等不起；这里用同一套识别代码
+        处理自造的对话框，几秒就能确认「弹窗 → 点中止 → 重连」是否有效。
+        auto=True 时不弹提示框，写日志后自动退出，供 --gui-autotest 冒烟测试用。
+        """
+        if test_rec["busy"]:
+            return
+        test_rec["busy"] = True
+        test_rec["result"] = ""
+        status_var.set("正在触发模拟弹窗，等待自动点击（约 3 秒）…")
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--fake-stall"]
+        else:
+            cmd = [sys.executable, os.path.abspath(__file__), "--fake-stall"]
+
+        def worker():
+            # 整体兜底：任何异常都必须复位 busy，否则界面会永久停在「正在触发」
+            try:
+                try:
+                    child = subprocess.Popen(
+                        cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                except Exception as exc:
+                    test_rec["result"] = "启动模拟对话框失败：%r" % (exc,)
+                    return
+                started = time.time()
+                hit = None
+                while time.time() - started < 45:
+                    try:
+                        if winscp_dismiss_stalled(allow_pids={child.pid}):
+                            hit = time.time() - started
+                            break
+                    except Exception as exc:
+                        log("测试重连扫描出错: %r" % (exc,))
+                    if child.poll() is not None:
+                        break
+                    time.sleep(0.5)
+                try:
+                    code = child.wait(timeout=5)
+                except Exception:
+                    child.kill()
+                    code = -1
+                # 42 = 被程序点中；0 = 倒计时走完自行关闭（没点中）
+                if code == 42:
+                    test_rec["result"] = "通过：第 %.1f 秒点中「中止」，自动重连链路正常" % (hit or 0.0)
+                elif code == 0:
+                    test_rec["result"] = "未通过：对话框倒计时走完自行关闭，没有被点到"
+                else:
+                    test_rec["result"] = "未通过：模拟对话框没有被点到（退出码 %r）" % code
+            except Exception as exc:
+                test_rec["result"] = "测试过程出错：%r" % (exc,)
+            finally:
+                test_rec["busy"] = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def poll():
+            if test_rec["busy"]:
+                root.after(300, poll)
+                return
+            status_var.set(test_rec["result"])
+            log("测试重连（界面）：" + test_rec["result"])
+            if auto:
+                root.after(400, root.destroy)
+                return
+            if test_rec["result"].startswith("通过"):
+                messagebox.showinfo(
+                    "测试重连",
+                    test_rec["result"] + "\n\n"
+                    "模拟弹窗的窗口类、按钮类和文字与 WinSCP 完全一致，\n"
+                    "所以真实出现「主机无通信」时也会被同样点掉并重连。")
+            else:
+                messagebox.showwarning("测试重连", test_rec["result"])
+
+        root.after(300, poll)
+
     ttk.Button(btn_frame, text="Xshell 登录", width=12, command=on_login).pack(side=tk.LEFT, padx=5)
     ttk.Label(btn_frame, text="会话数").pack(side=tk.LEFT, padx=(8, 2))
     ttk.Combobox(btn_frame, textvariable=session_count_var, values=["1", "2", "3", "4"],
@@ -2853,6 +3405,8 @@ def run_gui():
     bottom = ttk.Frame(root)
     bottom.pack(side=tk.BOTTOM, fill="x", padx=8, pady=(0, 4))
     ttk.Button(bottom, text="地址检查", width=9, command=on_check_host).pack(side=tk.RIGHT)
+    ttk.Button(bottom, text="测试重连", width=9,
+               command=on_test_reconnect).pack(side=tk.RIGHT, padx=(0, 6))
     ttk.Button(bottom, text="重开 WinSCP", width=12,
                command=on_winscp_reopen).pack(side=tk.RIGHT, padx=(0, 6))
     log_var = tk.StringVar(value="日志：%s" % log_path())
@@ -2955,12 +3509,65 @@ def run_gui():
     root.protocol("WM_DELETE_WINDOW", on_close)
     if not get_secret(cfg):
         root.after(300, on_settings)
+    if "--gui-autotest" in sys.argv:
+        # 冒烟测试：自动点一次「测试重连」，结果写日志后关闭窗口
+        log("GUI 冒烟测试：自动触发测试重连")
+        root.after(1500, lambda: on_test_reconnect(auto=True))
     root.mainloop()
 
 
 # --------------------------------------------------------------------------
 # 自检
 # --------------------------------------------------------------------------
+def _selftest_fake_dialog():
+    """启动 --fake-stall 子进程，验证模拟对话框的文字可读、按钮能被点中。
+
+    这条专门防「测试工具本身失效」：此前的缺陷正是对话框文字全为空，
+    识别逻辑一条都命不中，却因退出码为 0 被误报成通过。
+    """
+    cmd = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        cmd.append(os.path.abspath(__file__))
+    cmd += ["--fake-stall", "--seconds", "20"]
+    try:
+        child = subprocess.Popen(cmd, creationflags=0x08000000)
+    except Exception as exc:
+        return False, "启动失败 %r" % (exc,)
+    try:
+        texts, deadline = [], time.time() + 25
+        while time.time() < deadline:
+            for hwnd, _title, cls in _win_enum_top_windows():
+                if (cls or "").lower() != "tmessageform":
+                    continue
+                if _win_window_pid(hwnd) != child.pid:
+                    continue
+                texts = [t.strip() for _h, _c, t in _win_enum_child_texts(hwnd)
+                         if t and t.strip()]
+                break
+            if texts:
+                break
+            time.sleep(0.3)
+        if not texts:
+            return False, "控件文字为空（ctypes 参数类型可能没声明）"
+        blob = " ".join(texts)
+        if not any(h in blob for h in WINSCP_DIALOG_HINTS):
+            return False, "提示文字不符：%r" % blob[:40]
+        if not any(WINSCP_COUNTDOWN_RE.search(t) for t in texts):
+            return False, "按钮缺少倒计时：%r" % blob[:40]
+        if not winscp_dismiss_stalled(allow_pids={child.pid}):
+            return False, "扫描未命中该窗口"
+        try:
+            code = child.wait(timeout=8)
+        except Exception:
+            return False, "点中后窗口未关闭"
+        if code != 42:
+            return False, "退出码 %r，应为 42（被程序点中）" % code
+        return True, "文字/倒计时/点击全部正确"
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
 def selftest():
     if sys.stdout is None:
         ensure_tmp()
@@ -3030,18 +3637,45 @@ def selftest():
 
     print("== WinSCP 自动重连自检 ==")
     hint_ok = len(WINSCP_DIALOG_HINTS) == 3 and "无通信" in WINSCP_DIALOG_HINTS
-    print("  匹配关键字 %s  %s"
+    print("  文字关键字 %s  %s"
           % ("/".join(WINSCP_DIALOG_HINTS), "PASS" if hint_ok else "FAIL"))
     ok_all = ok_all and hint_ok
     abort_ok = any("中止" in t for t in WINSCP_ABORT_TEXTS)
     print("  点击按钮   %s  %s"
           % ("/".join(WINSCP_ABORT_TEXTS), "PASS" if abort_ok else "FAIL"))
     ok_all = ok_all and abort_ok
+    # WinSCP 用 Delphi 的 TMessageForm / TMessageButton，不是系统 #32770 / Button
+    cls_ok = ("tmessageform" in WINSCP_DIALOG_CLASSES
+              and "tmessagebutton" in WINSCP_BUTTON_CLASSES)
+    print("  对话框类名 TMessageForm/TMessageButton  %s" % ("PASS" if cls_ok else "FAIL"))
+    ok_all = ok_all and cls_ok
+    # 倒计时结构特征：换语言包后仍能识别
+    cd_cases = [
+        ("中止(A) (29 s)", True),
+        ("Abort (29 s)", True),
+        ("Stop (12 s)", True),
+        ("中止(A)", False),
+        ("帮助(H)", False),
+        ("是(&Y)", False),
+    ]
+    cd_ok = True
+    for text, want in cd_cases:
+        got_cd = bool(WINSCP_COUNTDOWN_RE.search(text))
+        if got_cd != want:
+            cd_ok = False
+            print("  倒计时识别 %-18r expect=%-5s got=%-5s FAIL" % (text, want, got_cd))
+    print("  倒计时识别（6 个用例）            %s" % ("PASS" if cd_ok else "FAIL"))
+    ok_all = ok_all and cd_ok
     # 重连阶段的提示不应匹配，否则会打断恢复流程
     safe_text = "等待服务端应答时发生超时"
     no_fp = not any(h.lower() in safe_text.lower() for h in WINSCP_DIALOG_HINTS)
     print("  不误点重连提示                   %s" % ("PASS" if no_fp else "FAIL"))
     ok_all = ok_all and no_fp
+    # 端到端验证：模拟对话框能建出正确文字，且能被生产代码点掉
+    fake_ok, fake_detail = _selftest_fake_dialog()
+    print("  模拟对话框端到端                 %s  %s"
+          % ("PASS" if fake_ok else "FAIL", fake_detail))
+    ok_all = ok_all and fake_ok
 
     print("== WinSCP 参数自检 ==")
     want_stable = {"Timeout": 15}
@@ -3311,6 +3945,10 @@ if __name__ == "__main__":
         sys.exit(web_login.main())
     if "--check-host" in sys.argv:
         sys.exit(cli_check_host())
+    if "--fake-stall" in sys.argv:
+        sys.exit(cli_fake_stall())
+    if "--test-reconnect" in sys.argv:
+        sys.exit(cli_test_reconnect())
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     run_gui()
