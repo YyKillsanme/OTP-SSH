@@ -1221,6 +1221,216 @@ def split_ip_list(text) -> list:
     return [x for x in re.split(r"[,;\s]+", str(text or "").strip()) if x]
 
 
+def _ip_to_int(ip: str):
+    m = _IPV4_RE.match((ip or "").strip())
+    if not m:
+        return None
+    a, b, c, d = (int(m.group(i)) for i in range(1, 5))
+    if max(a, b, c, d) > 255:
+        return None
+    return (a << 24) | (b << 16) | (c << 8) | d
+
+
+def same_subnet(ip1: str, ip2: str, prefix: int) -> bool:
+    """判断两个 IPv4 地址是否在同一网段。"""
+    n1, n2 = _ip_to_int(ip1), _ip_to_int(ip2)
+    if n1 is None or n2 is None or not (0 <= prefix <= 32):
+        return False
+    mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF if prefix else 0
+    return (n1 & mask) == (n2 & mask)
+
+
+def local_networks() -> list:
+    """枚举本机 IPv4 网卡，返回 [(ip, prefix_len, 网卡名)]。
+
+    用于判断堡垒机解析结果是否落在本机可达的网段里——比只看「是不是
+    RFC1918 地址」准得多：VPN 常常会下发 10.8.x.x 这类内网段，
+    此时域名被解析到 VPN 侧地址同样属于异常，光看地址类型分辨不出来。
+    """
+    script = (
+        "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.IPAddress -ne '127.0.0.1' } | "
+        "Select-Object IPAddress,PrefixLength,InterfaceAlias | ConvertTo-Csv -NoTypeInformation"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, encoding="gbk", errors="replace", timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = (out.stdout or "").strip()
+    except Exception as exc:
+        log("枚举本机网卡失败: %r" % (exc,))
+        return []
+
+    import csv
+    import io
+
+    rows = list(csv.reader(io.StringIO(text)))
+    networks = []
+    header = None
+    for row in rows:
+        if not row:
+            continue
+        cells = [c.strip().strip('"') for c in row]
+        if header is None:
+            header = [c.lower() for c in cells]
+            if "ipaddress" not in header:
+                header = None
+            continue
+        rec = dict(zip(header, cells))
+        ip = rec.get("ipaddress") or ""
+        if not _IPV4_RE.match(ip):
+            continue
+        try:
+            prefix = int(rec.get("prefixlength") or 0)
+        except Exception:
+            prefix = 0
+        networks.append((ip, prefix, rec.get("interfacealias") or ""))
+    return networks
+
+
+def describe_local_networks() -> str:
+    """把本机网卡整理成一行可读文本。"""
+    nets = local_networks()
+    if not nets:
+        return "本机网络：未取到"
+    parts = []
+    for ip, prefix, alias in nets[:4]:
+        tag = (" / " + alias) if alias else ""
+        parts.append("%s/%d%s" % (ip, prefix, tag))
+    return "本机网络：" + "；".join(parts)
+
+
+def local_dns_servers() -> list:
+    """取本机 IPv4 DNS 服务器地址，用于判断解析结果的可信度。"""
+    script = (
+        "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.ServerAddresses.Count -gt 0 } | "
+        "ForEach-Object { $_.ServerAddresses -join ',' } | Select-Object -Unique"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, encoding="gbk", errors="replace", timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = (out.stdout or "").strip()
+    except Exception as exc:
+        log("读取 DNS 服务器失败: %r" % (exc,))
+        return []
+    servers = []
+    for line in text.splitlines():
+        for item in split_ip_list(line):
+            if _IPV4_RE.match(item) and item not in servers:
+                servers.append(item)
+    return servers
+
+
+def check_host_report(cfg: dict) -> tuple:
+    """生成堡垒机地址检查报告，返回 (是否正常, 报告文本)。
+
+    判定顺序：配置的「期望 IP」优先；未配置时结合本机网段与 DNS 服务器判断，
+    比单纯看「是不是 RFC1918 地址」可靠——VPN 也会下发内网段地址，
+    只按地址类型判断会漏报。
+    """
+    host = (cfg.get("host") or "").strip()
+    expected = split_ip_list(cfg.get("expected_ip") or [])
+    nets = local_networks()
+    dns = local_dns_servers()
+
+    lines = []
+    if not host:
+        lines.append("尚未配置堡垒机主机地址。")
+        lines.append("")
+        lines.append("请在「设置 → 登录 → 主机」中填写后再试。")
+        return False, "\n".join(lines)
+
+    lines.append("主机：%s" % host)
+    if expected:
+        lines.append("期望 IP：%s" % "、".join(expected))
+    if nets:
+        lines.append(describe_local_networks())
+    if dns:
+        lines.append("DNS 服务器：%s" % "、".join(dns))
+    lines.append("")
+
+    if _IPV4_RE.match(host):
+        lines.append("解析：主机本身就是 IP 地址，无需解析。")
+        return True, "\n".join(lines)
+
+    ok, ips, detail = check_host_resolution(cfg)
+    if not ips:
+        lines.append("解析：失败")
+        lines.append("")
+        lines.append(detail or "无法解析该域名。")
+        return False, "\n".join(lines)
+
+    lines.append("解析：%s" % "、".join(ips))
+    lines.append("")
+
+    # 1. 与期望 IP 比对
+    if expected:
+        hit = [x for x in ips if x in expected]
+        if hit:
+            lines.append("判定：正常（与期望 IP 一致）")
+            return True, "\n".join(lines)
+        lines.append("判定：异常（与期望 IP 不一致）")
+        lines.append("")
+        lines.append("已清空 DNS 缓存重试，结果仍不符。常见原因是 VPN 或其它网络")
+        lines.append("接管了本机 DNS。可断开 VPN 后重试；若期望 IP 本身填写有误，")
+        lines.append("请在「设置 → 登录 → 期望 IP」中修正。")
+        return False, "\n".join(lines)
+
+    # 2. 未配置期望 IP 时，按本机网段与地址类型判断
+    private_ips = [x for x in ips if _ip_is_private(x)]
+    if not private_ips:
+        lines.append("判定：异常（解析到公网地址）")
+        lines.append("")
+        lines.append("堡垒机通常部署在内网，解析到公网地址多半是本机 DNS 被 VPN")
+        lines.append("或其它网络接管。建议断开 VPN 后重试。")
+        public_dns = [d for d in dns if not _ip_is_private(d)]
+        if public_dns:
+            lines.append("")
+            lines.append("提示：DNS 服务器 %s 为公网地址，符合 DNS 被接管的特征。"
+                         % "、".join(public_dns))
+        elif dns:
+            lines.append("")
+            lines.append("注：DNS 服务器 %s 本身是内网地址，解析结果却是公网地址。"
+                         % "、".join(dns))
+            lines.append("可联系网络管理员核查该域名的解析记录是否正确。")
+        lines.append("")
+        lines.append("若本机堡垒机确实使用公网地址，请在「设置 → 登录 → 期望 IP」")
+        lines.append("中填写该地址，之后按该值严格比对。")
+        return False, "\n".join(lines)
+
+    # 解析到内网地址：结合本机网段与 DNS 服务器给出结论
+    same = []
+    for ip in private_ips:
+        for nip, prefix, alias in nets:
+            if same_subnet(ip, nip, prefix):
+                same.append((ip, alias))
+                break
+    dns_all_private = bool(dns) and all(_ip_is_private(d) for d in dns)
+
+    if same:
+        ip, alias = same[0]
+        lines.append("判定：正常（%s 与本机网段%s一致）"
+                     % (ip, (" " + alias) if alias else ""))
+        return True, "\n".join(lines)
+
+    if dns_all_private:
+        lines.append("判定：正常（解析到内网地址 %s，DNS 服务器也在内网）"
+                     % "、".join(private_ips))
+        return True, "\n".join(lines)
+
+    lines.append("判定：疑似正常（解析到内网地址，但不在本机网段内）")
+    lines.append("")
+    lines.append("解析结果是内网地址，但与本机网卡不在同一网段，且 DNS 服务器")
+    lines.append("也不在内网。跨网段访问内网服务属常见情况，若实际连接正常可")
+    lines.append("忽略此提示；若连接异常，建议在「设置 → 登录 → 期望 IP」中")
+    lines.append("固定正确地址，以便之后按该值严格比对。")
+    return True, "\n".join(lines)
+
+
 def flush_dns_cache() -> bool:
     """清空 Windows DNS 客户端缓存，不需要管理员权限。"""
     try:
@@ -2465,6 +2675,8 @@ def run_gui():
         if not host:
             sess = find_session(cfg.get("session") or "")
             host = (read_session_fields(sess).get("Host") or "").strip() if sess else ""
+            if host:
+                cfg["host"] = host
         if not host:
             messagebox.showinfo(
                 "地址检查",
@@ -2472,25 +2684,15 @@ def run_gui():
             return
         status_var.set("正在检查 %s …" % host)
         root.update_idletasks()
-        ok, ips, detail = check_host_resolution(cfg)
-        expected = split_ip_list(cfg.get("expected_ip") or "")
+        ok, text = check_host_report(cfg)
         if ok:
-            if not ips:
-                text = "地址检查通过：%s 本身就是 IP，无需解析。" % host
-            else:
-                text = "堡垒机地址正常：\n\n  %s -> %s\n" % (host, "、".join(ips))
-                if expected:
-                    text += "\n与「期望 IP」一致。"
-                else:
-                    text += ("\n未配置「期望 IP」，只校验了能否解析到内网地址。\n"
-                             "需要严格校验时可在「设置 → 登录 → 期望 IP」里填写。")
             status_var.set("地址检查通过")
-            log("地址检查通过：%s -> %s" % (host, "、".join(ips) or host))
+            log("地址检查通过：%s" % host)
             messagebox.showinfo("地址检查", text)
         else:
             status_var.set("地址检查异常")
-            log("地址检查异常：%s" % detail.replace("\n", " "))
-            messagebox.showwarning("地址检查", detail)
+            log("地址检查异常：%s" % text.replace("\n", " "))
+            messagebox.showwarning("地址检查", text)
 
     def on_winscp_reopen():
         status_var.set("正在读取 WinSCP 会话…")
@@ -2879,12 +3081,50 @@ def selftest():
     return 0 if ok_all else 1
 
 
+def cli_check_host() -> int:
+    """供脚本调用的地址检查：读取配置并弹窗显示结果。
+
+    检查内容全部来自运行环境（本机网卡、DNS 服务器、实际解析结果），
+    不依赖任何写死的地址，换堡垒机或换网络都不用改脚本。
+    """
+    cfg = load_config()
+    if not (cfg.get("host") or "").strip():
+        sess = find_session(cfg.get("session") or "")
+        host = (read_session_fields(sess).get("Host") or "").strip() if sess else ""
+        if host:
+            cfg["host"] = host
+
+    ok, text = check_host_report(cfg)
+    log("地址检查（脚本调用）：%s" % ("正常" if ok else "异常"))
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        title = "地址检查 — 正常" if ok else "地址检查 — 异常"
+        if ok:
+            messagebox.showinfo(title, text)
+        else:
+            messagebox.showwarning(title, text)
+        root.destroy()
+    except Exception as exc:
+        log("显示地址检查结果失败: %r" % (exc,))
+        try:
+            print(text)
+        except Exception:
+            pass
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
     ensure_tmp()
     if "--web-login" in sys.argv:
         import web_login
 
         sys.exit(web_login.main())
+    if "--check-host" in sys.argv:
+        sys.exit(cli_check_host())
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     run_gui()

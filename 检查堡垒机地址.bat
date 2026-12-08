@@ -1,42 +1,43 @@
 @echo off
 chcp 936 >nul
-setlocal enabledelayedexpansion
-rem 换堡垒机时只改下面两行
-set "HOST=ris.testplus.cn"
-set "EXPECT=10.11.32.244"
-
 echo ============================================
-echo   堡垒机地址解析检查
+echo   堡垒机地址检查
 echo ============================================
 echo.
+echo   检查内容：
+echo     - 本机网卡与网段
+echo     - 本机 DNS 服务器
+echo     - 堡垒机域名实际解析结果
+echo     - 综合判定是否正常
+echo.
+echo   主机地址取自 config.json，无需在此修改。
+echo.
 
-set "IP="
-for /f "tokens=2 delims=[]" %%i in ('ping -n 1 "!HOST!" 2^>nul ^| findstr /c:"["') do (
-    if not defined IP set "IP=%%i"
-)
+cd /d "%~dp0"
 
-if not defined IP (
-    echo   !HOST! 解析失败
-    echo.
-    echo   网络可能已断开，或本机 DNS 不可用。
-    echo   排查：确认能正常上网后重试，或检查 VPN 是否异常。
+if exist "BastionLogin.exe" (
+    echo   正在启动检查程序（首次运行需解压，约 5-10 秒）…
+    start "" "BastionLogin.exe" --check-host
     goto :end
 )
 
-echo   !HOST! -^> !IP!
-echo.
-
-echo !EXPECT! | findstr /c:"!IP!" >nul
-if not errorlevel 1 (
-    echo   [正常] 解析地址符合预期 !EXPECT!
-) else (
-    echo   [异常] 预期 !EXPECT!，实际 !IP!
-    echo.
-    echo   若为 28.x / 47.x 等陌生地址，通常是 VPN 或其它网络
-    echo   接管了 DNS。可先断开 VPN 再试，或联系网络管理员。
-    echo.
-    echo   提示：主界面右下角「地址检查」按钮会自动清 DNS 缓存重试。
+if exist "bastion_login.py" (
+    where python >nul 2>nul
+    if not errorlevel 1 (
+        echo   正在检查…
+        echo.
+        python bastion_login.py --check-host
+        goto :end
+    )
+    echo   [错误] 未找到 python，无法运行源码版。
+    echo   请使用打包好的 BastionLogin.exe，或安装 Python 后重试。
+    goto :end
 )
+
+echo   [错误] 当前目录下未找到 BastionLogin.exe 或 bastion_login.py。
+echo   请把本脚本与程序放在同一目录。
+echo.
+echo   当前目录：%CD%
 
 :end
 echo.
