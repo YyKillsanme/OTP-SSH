@@ -38,12 +38,13 @@ $interval = $pingMinutes * 60 + $pingSecs
 # 是堡垒机的 SFTP 数据通道僵死了。试过 WinSCP 官方建议的 SendBuf=0 + SshSimple=0、
 # 也试过把 SFTP 降到 v3，都没能避免（四项全开着照样卡）。
 # 唯一有效的是「重新连接」，所以把它交给 WinSCP 自己做：
-#   Timeout=60                 放宽等待，给自动重连留先手（默认 15 秒太短）
-#   SessionReopenAutoStall     停滞多久自动重连（默认 60000，会比超时晚，弹窗先出）
-# 踩过的坑：官方文档写 Timeout=0 表示禁用超时，但 6.1.2 实测是「0 秒就超时」，
-#           连接阶段每一步都立刻判超时，表现为卡在「寻找主机…」无限重试。千万别填 0。
+#   Timeout=15                 默认值，卡住 15 秒弹等待提示
+#   SessionReopenAutoStall     停滞多久自动重连
+# ！！关键约束：官方文档要求 Reconnect after 必须大于 Server response timeout，
+#   即 SessionReopenAutoStall 必须 > Timeout，否则自动重连根本不触发。
+#   曾把 Stall 设 30 秒、Timeout 设 60 秒，顺序反了，从来没生效过。
 # 早期版本还写过 SendBuf=0 / SshSimple=0，实测无效且拖慢传输，现在改为清理掉。
-$timeout = 60
+$timeout = 15
 $reopenStallMs = 30000
 
 Write-Host "============================================"
@@ -140,7 +141,7 @@ foreach ($s in $sessions) {
     $tag = if ($DryRun) { '[将设置]' } else { '[已设置]' }
     Write-Host ("  {0} {1}" -f $tag, $label) -ForegroundColor Green
     Write-Host ("           保活: PingType {0} -> 2(哑命令)   间隔 {1}分{2}秒 -> {3}分{4}秒" -f $oldType, $oldMin, $oldSecs, $pingMinutes, $pingSecs)
-    Write-Host ("           超时: {0} -> {1} 秒（原来 15 秒太短，弹窗总是抢在前面）" -f $oldTimeout, $timeout)
+    Write-Host ("           超时: {0} -> {1} 秒（卡住这么久弹等待提示）" -f $oldTimeout, $timeout)
 }
 
 # 传输队列恢复默认值。早期版本曾把这两项改成 0/1 想避开后台连接，
@@ -163,6 +164,7 @@ $curStall = if ($qi.GetValueNames() -contains 'SessionReopenAutoStall') { $qi.Ge
 $tag3 = if ($DryRun) { '[将设置]' } else { '[已设置]' }
 Write-Host ("  {0} 操作停滞自动重连：{1} -> {2} 毫秒" -f $tag3, $curStall, $reopenStallMs) -ForegroundColor Green
 Write-Host "           卡住后由 WinSCP 自己重连，等于替你点那一下「重新连接」。" -ForegroundColor Gray
+Write-Host "           注意：该阈值必须大于 Timeout，否则不会触发（官方要求）。" -ForegroundColor Gray
 if ($DryRun) {
     if ($ProtocolLog) {
         Write-Host ""
@@ -225,8 +227,9 @@ Write-Host "共处理 $($sessions.Count) 项，原值已备份到：$backup"
 Write-Host ""
 Write-Host "写入内容：" -ForegroundColor Cyan
 Write-Host "  1) 每 $pingSecs 秒发送一次空 SSH 数据包 —— 防空闲被回收导致断连"
-Write-Host "  2) Timeout=$timeout 秒                       —— 放宽等待，给自动重连留先手"
-Write-Host "  3) 停滞 $([int]($reopenStallMs/1000)) 秒自动重连          —— 比超时早，弹窗前就把连接换掉"
+Write-Host "  2) Timeout=$timeout 秒                       —— 卡住这么久弹出等待提示"
+Write-Host "  3) 停滞 $([int]($reopenStallMs/1000)) 秒自动重连          —— 弹窗后不用管，到点自己恢复"
+Write-Host "     （官方要求：自动重连阈值 $([int]($reopenStallMs/1000)) 秒 > 超时 $timeout 秒）"
 Write-Host ""
 Write-Host "下一步：从网页堡垒机重新拉起 WinSCP 即生效（此时不应有 WinSCP 在后台运行）。" -ForegroundColor Cyan
 Write-Host ""

@@ -144,11 +144,29 @@ Connection was lost × 0
 挂机 15 小时后回来传文件，下载上传双双成功，一次弹窗都没有。之前的
 `PingType=1` 时代，23~35 分钟就会卡死。
 
-**② 兜底：别让弹窗打断** —— 万一保活还是没拦住，也别弹窗打断人。
-`Timeout=60` + `SessionReopenAutoStall=30000`：停滞 30 秒自动重连，
-**重连比超时早 30 秒**，弹窗来不及出现连接就换好了。
+**② 兜底：别让操作一直卡死** —— 万一保活还是没拦住，靠自动重连恢复。
 
-> ⚠️ `Timeout` 千万别填 0。官方文档写 0 = 禁用超时，但 6.1.2 实测是
+这里有个**官方硬约束**，踩过两次坑：
+
+> Use *Reconnect after* to set how long should WinSCP keep waiting for response.
+> **Note that this value should be higher than Server response timeout.**
+
+即 `SessionReopenAutoStall` 必须**大于** `Timeout`，否则自动重连根本不触发。
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| `Timeout` | 15 秒（默认） | 卡住 15 秒弹出「继续等待」提示 |
+| `SessionReopenAutoStall` | 30000 ms | 停滞 30 秒自动重连，弹窗随后自动消失 |
+
+失败过的两种组合（都别用）：
+
+| Timeout | Stall | 结果 |
+|---|---|---|
+| 60 秒 | 60000 ms | 两者相等，撞车，弹窗总先出 |
+| 60 秒 | 30000 ms | **Stall < Timeout，完全不触发** |
+| 15 秒 | 30000 ms | ✅ 正确：15 秒弹窗 → 再 15 秒自动重连 |
+
+> ⚠️ `Timeout` 也别填 0。官方文档写 0 = 禁用超时，但 6.1.2 实测是
 > 「0 秒就超时」—— 连接阶段每一步都立刻判超时，WinSCP 会卡在「寻找主机…」
 > 无限重试，比弹窗难受得多。
 

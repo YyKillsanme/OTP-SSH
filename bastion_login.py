@@ -1346,21 +1346,20 @@ WINSCP_PING_MINUTES = 0
 WINSCP_PING_SECS = 30
 
 # 兜底：万一保活还是没拦住，也别让弹窗打断操作。
-# 超时放宽到 60 秒、停滞 30 秒自动重连——重连比超时早，弹窗来不及出现。
-# 试过 WinSCP 官方建议的 SendBuf=0 + SshSimple=0，也试过把 SFTP 降到 v3，
-# 都没能避免，已清理掉。
+# 【关键约束】WinSCP 官方文档明确要求：
+#   "this value should be higher than Server response timeout"
+# 即 SessionReopenAutoStall 必须 > Timeout，否则自动重连根本不触发。
+# 我第一版把 Stall 设成 30 秒、Timeout 设成 60 秒，顺序反了，所以从来没生效过。
+# 现在：Timeout=15（默认）→ 15 秒弹窗；Stall=30 秒 → 再过 15 秒自动重连。
+# 弹窗出现后不用管它，到点会自己消失、操作接着做。
 WINSCP_STABILITY = (
-    # 默认 15 秒太短，弹窗总是抢在自动重连之前跳出来；放宽到 60 秒，
-    # 给下面的「停滞 30 秒自动重连」留出先手。
-    # 注意：官方文档写 Timeout=0 表示禁用超时，但 6.1.2 实测是「0 秒就超时」，
-    #       连接阶段每一小步都立刻判超时，表现为卡在「寻找主机…」无限重试。
-    #       千万别填 0。
-    ("Timeout", 60),
+    ("Timeout", 15),
 )
 
 # 「操作停滞自动重连」：停滞超过这个毫秒数就自己重建连接，不用等人点。
-# 注册表默认 60000，正好和 Timeout 的 60 秒撞在一起，弹窗总是抢先出现；
-# 调到 30 秒就能在弹窗前把连接换掉——也就是用户手动做的那一下「重新连接」。
+# 【必须大于 Timeout】官方文档：Reconnect after 应高于 Server response timeout，
+# 否则不会触发。原来的 60000 与 Timeout=60 撞车，30000 又小于 Timeout=60，
+# 两种组合都失效过；现在 Timeout=15 秒、Stall=30 秒，顺序正确。
 # 这项在 Configuration\Interface 下，属全局设置，对网页拉起的临时会话同样生效。
 WINSCP_IFACE_KEY = r"Software\Martin Prikryl\WinSCP 2\Configuration\Interface"
 WINSCP_REOPEN_STALL_MS = 30000
@@ -1457,6 +1456,16 @@ def apply_winscp_keepalive(cfg: dict = None):
     import winreg
 
     stability = list(WINSCP_STABILITY)
+    timeout_sec = dict(WINSCP_STABILITY)["Timeout"]
+    # 官方约束：Reconnect after 必须大于 Server response timeout，否则不触发。
+    # 这里硬校验，避免以后再配出「Stall < Timeout」这种静默失效的组合。
+    if timeout_sec <= 0:
+        return False, "Timeout 必须大于 0（填 0 会变成 0 秒超时，连接会无限重试）。"
+    if WINSCP_REOPEN_STALL_MS <= timeout_sec * 1000:
+        return False, (
+            "配置不正确：停滞重连阈值（%d 毫秒）必须大于超时（%d 秒）。\n\n"
+            "这是 WinSCP 官方要求，否则自动重连不会触发。"
+            % (WINSCP_REOPEN_STALL_MS, timeout_sec))
 
     try:
         targets = _winscp_targets()
@@ -1555,12 +1564,13 @@ def apply_winscp_keepalive(cfg: dict = None):
     return True, (
         "已写入 %d 项（默认设置 + 已保存会话）\n\n"
         "· 每 %d 秒执行一次保活命令（path 规范化，防堡垒机把空闲会话掐掉）\n"
-        "· 超时从 15 秒放宽到 %d 秒（原来的 15 秒太短，弹窗总是抢在前面）\n"
-        "· 传输停滞 %d 秒自动重连 —— 它比超时早，弹窗来不及出现就把连接换掉了\n\n"
-        "卡住后最多等 %d 秒，WinSCP 会自己重建连接接着做，正常情况下你只会看到"
-        "标题栏闪一下。%s"
-        % (len(written), WINSCP_PING_SECS, dict(WINSCP_STABILITY)["Timeout"],
-           WINSCP_REOPEN_STALL_MS // 1000, WINSCP_REOPEN_STALL_MS // 1000, queue_note))
+        "· 超时 %d 秒：卡住这么久会弹出等待提示\n"
+        "· 停滞 %d 秒自动重连：弹窗出现后不用管，再过 %d 秒会自己恢复\n\n"
+        "自动重连阈值必须大于超时，这是 WinSCP 官方要求（%d 秒 > %d 秒 ✓）。%s"
+        % (len(written), WINSCP_PING_SECS, timeout_sec,
+           WINSCP_REOPEN_STALL_MS // 1000,
+           WINSCP_REOPEN_STALL_MS // 1000 - timeout_sec,
+           WINSCP_REOPEN_STALL_MS // 1000, timeout_sec, queue_note))
 
 
 # --------------------------------------------------------------------------
@@ -2646,16 +2656,18 @@ def selftest():
     ok_all = ok_all and got == want
 
     print("== WinSCP 参数自检 ==")
-    want_stable = {"Timeout": 60}
+    want_stable = {"Timeout": 15}
     got_stable = dict(WINSCP_STABILITY)
-    print("  传输稳定参数 %-34s %s"
+    print("  传输超时参数 %-34s %s"
           % (got_stable, "PASS" if got_stable == want_stable else "FAIL"))
     ok_all = ok_all and got_stable == want_stable
-    timeout_ok = got_stable.get("Timeout", 0) > 0
-    print("  Timeout 必须 > 0（0 会变成 0 秒超时） %s" % ("PASS" if timeout_ok else "FAIL"))
-    ok_all = ok_all and timeout_ok
-    stall_ok = WINSCP_REOPEN_STALL_MS == 30000
-    print("  停滞自动重连 30 秒              %s" % ("PASS" if stall_ok else "FAIL"))
+    timeout_sec = got_stable.get("Timeout", 0)
+    print("  Timeout 必须 > 0（0 会变成 0 秒超时） %s"
+          % ("PASS" if timeout_sec > 0 else "FAIL"))
+    ok_all = ok_all and timeout_sec > 0
+    stall_ok = WINSCP_REOPEN_STALL_MS == 30000 and WINSCP_REOPEN_STALL_MS > timeout_sec * 1000
+    print("  停滞重连 %d 秒（必须 >%d 秒）      %s"
+          % (WINSCP_REOPEN_STALL_MS // 1000, timeout_sec, "PASS" if stall_ok else "FAIL"))
     ok_all = ok_all and stall_ok
     keepalive_ok = (WINSCP_PING_TYPE == 2 and WINSCP_PING_MINUTES * 60
                     + WINSCP_PING_SECS == 30)

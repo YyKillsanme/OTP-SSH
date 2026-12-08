@@ -271,12 +271,22 @@ RIS 堡垒机一键登录工具 —— 使用说明
       PingIntervalSecs 才是秒。写成字符串或只给分钟数都会被静默忽略并回退成
       「关闭」。
 
-  (2) 兜底：别让弹窗打断 —— 万一保活还是没拦住，也别弹窗。
-        Timeout=60            默认 15 秒太短，弹窗总抢先
-        SessionReopenAutoStall=30000
-                              停滞 30 秒自动重连 —— 比超时早，弹窗前就换掉连接
-      后一项是全局设置（Configuration\Interface 下），对网页拉起的临时
-      会话同样生效。
+  (2) 兜底：别让操作一直卡死 —— 万一保活还是没拦住，靠自动重连恢复。
+
+      ！！官方硬约束（踩过两次坑）：
+         "Reconnect after" 必须大于 "Server response timeout"，
+         即 SessionReopenAutoStall 必须 > Timeout，否则自动重连根本不触发。
+
+        Timeout=15 秒                卡住这么久弹出「继续等待」提示
+        SessionReopenAutoStall=30000 停滞 30 秒自动重连，弹窗随后消失
+
+      失败过的组合（都别用）：
+        Timeout=60 + Stall=60000   两者相等撞车，弹窗总先出
+        Timeout=60 + Stall=30000   Stall < Timeout，完全不触发
+        Timeout=15 + Stall=30000   正确：15 秒弹窗 → 再 15 秒自动重连
+
+      注：后一项是全局设置（Configuration\Interface 下），对网页拉起的
+      临时会话同样生效。
 
       ！！警告：不要把 Timeout 设成 0 想「关掉弹窗」。官方文档写 0 = 禁用
       超时，但 6.1.2 实测是「0 秒就超时」——连接阶段每一步都立刻判超时，
