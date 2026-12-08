@@ -349,9 +349,18 @@ def _log_page_hint(page):
         pass
 
 
+# 浏览器最长保持时间；超过即自行退出。原实现是纯 while True，只有页面全部
+# 关闭才结束，一旦 Playwright 的连接状态不再更新，进程就会无限期挂住，
+# 占着 PyInstaller 的 _MEI 解压目录不放。
+KEEP_OPEN_MAX_HOURS = 8
+
+
 def _keep_open(ctx):
-    """保持浏览器存活，直到用户关闭窗口。"""
-    log("浏览器保持打开中（关闭浏览器后本进程自动退出）")
+    """保持浏览器存活，直到用户关闭窗口或到达时间上限。"""
+    limit = KEEP_OPEN_MAX_HOURS * 3600
+    log("浏览器保持打开中（关闭浏览器后本进程自动退出，最长 %d 小时）"
+        % KEEP_OPEN_MAX_HOURS)
+    started = time.time()
     try:
         if ctx.pages:
             try:
@@ -361,6 +370,9 @@ def _keep_open(ctx):
         while True:
             time.sleep(2)
             if not ctx.pages:
+                break
+            if time.time() - started > limit:
+                log("已达 %d 小时上限，自动退出" % KEEP_OPEN_MAX_HOURS)
                 break
     except Exception:
         pass

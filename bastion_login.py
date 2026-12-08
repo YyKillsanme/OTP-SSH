@@ -1126,6 +1126,37 @@ def _is_our_web_login(name: str, cmdline: str) -> bool:
     return False
 
 
+# 自己启动的子进程 PID，主程序退出时统一收拾
+_SPAWNED_CHILDREN = []
+
+
+def spawn_child(cmd, **kwargs):
+    """启动子进程并登记 PID。
+
+    PyInstaller onefile 的子进程会复用主进程解压出的 _MEI 目录，子进程若在主程序
+    退出后仍存活，该目录就删不掉，退出时会弹「Failed to remove temporary directory」，
+    同时留下上百 MB 的临时文件。
+    """
+    proc = subprocess.Popen(cmd, **kwargs)
+    _SPAWNED_CHILDREN.append(proc.pid)
+    return proc
+
+
+def kill_spawned_children() -> int:
+    """终止自己启动的全部子进程，返回处理数量。"""
+    killed = 0
+    for pid in list(_SPAWNED_CHILDREN):
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            killed += 1
+        except Exception as exc:
+            log("结束子进程 %s 失败: %r" % (pid, exc))
+    _SPAWNED_CHILDREN.clear()
+    return killed
+
+
 def stop_web_login() -> int:
     """结束旧的网页登录进程及其浏览器子进程，避免旧窗口残留。"""
     stopped = 0
@@ -1177,7 +1208,7 @@ def start_web_login(cfg: dict) -> str:
             cmd = [sys.executable, "--web-login"]
         else:
             cmd = [sys.executable, web_script]
-        subprocess.Popen(cmd, close_fds=True)
+        spawn_child(cmd, close_fds=True)
         log("已拉起网页登录进程")
         extra = "（已重启旧窗口）" if stopped else ""
         return "已拉起网页登录%s，浏览器窗口稍后出现；日志：%s" % (
@@ -3318,7 +3349,7 @@ def run_gui():
             # 整体兜底：任何异常都必须复位 busy，否则界面会永久停在「正在触发」
             try:
                 try:
-                    child = subprocess.Popen(
+                    child = spawn_child(
                         cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 except Exception as exc:
                     test_rec["result"] = "启动模拟对话框失败：%r" % (exc,)
@@ -3504,6 +3535,16 @@ def run_gui():
 
     def on_close():
         stop_feeders()
+        # 必须收拾子进程：它们复用主进程的 _MEI 解压目录，残留在退出时会报
+        # 「Failed to remove temporary directory」并留下上百 MB 垃圾。
+        # 只杀自己登记过的 PID，不做全量进程枚举——那要花三四秒，退出会很卡。
+        # 旧版本遗留的孤儿由下次点「网页登录」时的 stop_web_login 兜底清理。
+        try:
+            n = kill_spawned_children()
+            if n:
+                log("退出时已结束 %d 个后台子进程" % n)
+        except Exception as exc:
+            log("退出时结束后台子进程失败: %r" % (exc,))
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
