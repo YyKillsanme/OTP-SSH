@@ -2168,7 +2168,7 @@ def run_gui():
             row=1, column=3, sticky="w", **pad)
         ttk.Label(g1, text="期望 IP 留空则只校验能否解析到内网地址；填写后严格比对，多个用逗号分隔",
                   font=("Microsoft YaHei UI", 8), foreground="#888").grid(
-            row=2, column=1, columnspan=3, sticky="w", padx=8)
+            row=2, column=1, columnspan=3, sticky="w", padx=8, pady=(0, 4))
 
         ttk.Label(g1, text="账号").grid(row=3, column=0, sticky="e", **pad)
         ttk.Entry(g1, textvariable=user_var).grid(row=3, column=1, columnspan=3, sticky="ew", **pad)
@@ -2189,13 +2189,13 @@ def run_gui():
 
         pwd_btn.configure(command=toggle_pwd)
         ttk.Label(g1, text="留空 = 沿用会话已存口令；勾选下方开关后才由脚本回填",
-                  foreground="#888").grid(row=3, column=1, columnspan=3, sticky="w")
+                  foreground="#888").grid(row=5, column=1, columnspan=3, sticky="w")
 
-        ttk.Label(g1, text="网页口令").grid(row=4, column=0, sticky="e", **pad)
+        ttk.Label(g1, text="网页口令").grid(row=6, column=0, sticky="e", **pad)
         webpwd_entry = ttk.Entry(g1, textvariable=webpwd_var, show="\u2022")
-        webpwd_entry.grid(row=4, column=1, columnspan=2, sticky="ew", **pad)
+        webpwd_entry.grid(row=6, column=1, columnspan=2, sticky="ew", **pad)
         webpwd_btn = ttk.Button(g1, text="显示", width=6)
-        webpwd_btn.grid(row=4, column=3, sticky="w", padx=6)
+        webpwd_btn.grid(row=6, column=3, sticky="w", padx=6)
 
         def toggle_webpwd():
             if webpwd_btn["text"] == "显示":
@@ -2207,13 +2207,13 @@ def run_gui():
 
         webpwd_btn.configure(command=toggle_webpwd)
         ttk.Label(g1, text="留空 = 与上面的登录口令相同",
-                  foreground="#888").grid(row=5, column=1, columnspan=3, sticky="w")
+                  foreground="#888").grid(row=7, column=1, columnspan=3, sticky="w")
 
-        ttk.Label(g1, text="网页内核").grid(row=6, column=0, sticky="e", **pad)
+        ttk.Label(g1, text="网页内核").grid(row=8, column=0, sticky="e", **pad)
         ttk.Combobox(g1, textvariable=browser_var, values=browser_choices,
-                     state="readonly").grid(row=6, column=1, columnspan=2, sticky="ew", **pad)
+                     state="readonly").grid(row=8, column=1, columnspan=2, sticky="ew", **pad)
         ttk.Button(g1, text="下载 Chromium", width=14,
-                   command=lambda: install_chromium()).grid(row=6, column=3, sticky="w", padx=6)
+                   command=lambda: install_chromium()).grid(row=8, column=3, sticky="w", padx=6)
 
         found = detect_browsers()
         found_names = [name for key, name in
@@ -2221,10 +2221,10 @@ def run_gui():
                        if found.get(key)]
         tip = ("已检测到：" + "、".join(found_names)) if found_names else \
             "未检测到任何浏览器，请选「Playwright 自带 Chromium」并点「下载 Chromium」"
-        ttk.Label(g1, text=tip, foreground="#888").grid(row=7, column=1, columnspan=3, sticky="w")
+        ttk.Label(g1, text=tip, foreground="#888").grid(row=9, column=1, columnspan=3, sticky="w")
 
         ttk.Checkbutton(g1, text="由脚本回填 SSH 口令（实验性：Xshell 7/8）",
-                        variable=fill_pwd_var).grid(row=8, column=1, columnspan=3, sticky="w", pady=(6, 0))
+                        variable=fill_pwd_var).grid(row=10, column=1, columnspan=3, sticky="w", pady=(6, 0))
 
         # ---------- 二次认证 ----------
         g2 = ttk.Frame(tab_totp)
