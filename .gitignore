@@ -5,6 +5,7 @@ __pycache__/
 # 敏感文件
 config.json
 xshell.otp
+winscp_session.dat
 
 # 临时文件
 *.tmp

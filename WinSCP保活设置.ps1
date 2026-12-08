@@ -11,15 +11,40 @@
 #       若在 WinSCP 运行期间改注册表，关闭它时改动会被覆盖回原样。
 #       因此本脚本会等待 WinSCP 关闭（或 -Force 时强制结束）后再写入。
 #
-# 取值依据：WinSCP.exe 内建枚举名表为 "Off;Null;Dummy"，配置中以字符串存储，
-# 故 PingType 写 String "Null"（= 发送空 SSH 数据包），PingInterval 写 DWord 秒数。
+# 取值依据（基于 WinSCP 6.1.2 实测）：
+#   PingType         REG_DWORD  0=关闭 1=发送空 SSH 数据包 2=发送哑命令
+# 必须用 2（哑命令）而不是 1（空包）。官方文档：
+#   "Some servers may be configured not to count these packets as data and thus
+#    they will still disconnect clients sending them."
+# 齐治堡垒机就是这种——空包不认，挂一小时不操作照样掐会话，
+# 回来一操作就弹「无通信」。PingType=2 在 SFTP 下执行 realpath("/")，
+# 是真实协议请求，服务器才算你活跃。
+#   PingInterval     REG_DWORD  分钟部分
+#   PingIntervalSecs REG_DWORD  秒部分，实际间隔 = 分钟*60 + 秒
+# 写成字符串 "Null" 会被静默忽略并回退为关闭；只写 PingInterval=30 会被当成 30 分钟。
 #
 # -ProtocolLog：额外打开 SSH 协议层日志（LogProtocol=1）。keepalive 空包是传输层的
 #   SSH_MSG_IGNORE，默认 LogProtocol=0 时日志里看不到它，开启后才能验证保活真的在发。
 $ErrorActionPreference = 'Stop'
 $base = 'HKCU:\Software\Martin Prikryl\WinSCP 2\Sessions'
-$pingType = 'Null'
-$interval = 30
+$pingType = 2
+$pingMinutes = 0
+$pingSecs = 30
+$interval = $pingMinutes * 60 + $pingSecs
+
+# 传输稳定参数：让卡住的连接自己恢复。
+# 日志实测：连接存活二十多分钟后，SFTP 的 READ/WRITE 请求发出后服务器不再应答，
+# 而同一时刻空包仍在正常发送、目录列表仍毫秒级返回——SSH 连接没断，
+# 是堡垒机的 SFTP 数据通道僵死了。试过 WinSCP 官方建议的 SendBuf=0 + SshSimple=0、
+# 也试过把 SFTP 降到 v3，都没能避免（四项全开着照样卡）。
+# 唯一有效的是「重新连接」，所以把它交给 WinSCP 自己做：
+#   Timeout=60                 放宽等待，给自动重连留先手（默认 15 秒太短）
+#   SessionReopenAutoStall     停滞多久自动重连（默认 60000，会比超时晚，弹窗先出）
+# 踩过的坑：官方文档写 Timeout=0 表示禁用超时，但 6.1.2 实测是「0 秒就超时」，
+#           连接阶段每一步都立刻判超时，表现为卡在「寻找主机…」无限重试。千万别填 0。
+# 早期版本还写过 SendBuf=0 / SshSimple=0，实测无效且拖慢传输，现在改为清理掉。
+$timeout = 60
+$reopenStallMs = 30000
 
 Write-Host "============================================"
 Write-Host " WinSCP 保活设置（针对堡垒机拉起的临时会话）"
@@ -93,19 +118,51 @@ foreach ($s in $sessions) {
     $label = if ($isDefault) { '默认设置（临时会话继承此项）' } else { $name }
 
     $oldType = if ($names -contains 'PingType') { $item.GetValue('PingType') } else { '未设置(关闭)' }
-    $oldInt = if ($names -contains 'PingInterval') { $item.GetValue('PingInterval') } else { '未设置' }
-    $lines += ("{0}`tPingType={1}`tPingInterval={2}" -f $name, $oldType, $oldInt)
+    $oldMin = if ($names -contains 'PingInterval') { $item.GetValue('PingInterval') } else { '未设置' }
+    $oldSecs = if ($names -contains 'PingIntervalSecs') { $item.GetValue('PingIntervalSecs') } else { '未设置' }
+    $oldSendBuf = if ($names -contains 'SendBuf') { $item.GetValue('SendBuf') } else { '未设置(默认262144)' }
+    $oldSshSimple = if ($names -contains 'SshSimple') { $item.GetValue('SshSimple') } else { '未设置(默认1)' }
+    $oldTimeout = if ($names -contains 'Timeout') { $item.GetValue('Timeout') } else { '未设置(默认15)' }
+    $lines += ("{0}`tPingType={1}`tPingInterval={2}`tPingIntervalSecs={3}`tSendBuf={4}`tSshSimple={5}`tTimeout={6}" -f $name, $oldType, $oldMin, $oldSecs, $oldSendBuf, $oldSshSimple, $oldTimeout)
 
     if (-not $DryRun) {
-        New-ItemProperty -LiteralPath $s.PSPath -Name 'PingType' -Value $pingType -PropertyType String -Force | Out-Null
-        New-ItemProperty -LiteralPath $s.PSPath -Name 'PingInterval' -Value $interval -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -LiteralPath $s.PSPath -Name 'PingType' -Value $pingType -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -LiteralPath $s.PSPath -Name 'PingInterval' -Value $pingMinutes -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -LiteralPath $s.PSPath -Name 'PingIntervalSecs' -Value $pingSecs -PropertyType DWord -Force | Out-Null
+        Remove-ItemProperty -LiteralPath $s.PSPath -Name 'PingIntervalSec' -ErrorAction SilentlyContinue
+        New-ItemProperty -LiteralPath $s.PSPath -Name 'Timeout' -Value $timeout -PropertyType DWord -Force | Out-Null
+        # 早期版本试过下面三项，实测对卡顿无效且会拖慢传输，清掉回默认
+        foreach ($k in @('SendBuf', 'SshSimple', 'SFTPMaxVersion')) {
+            Remove-ItemProperty -LiteralPath $s.PSPath -Name $k -ErrorAction SilentlyContinue
+        }
     }
 
     $tag = if ($DryRun) { '[将设置]' } else { '[已设置]' }
     Write-Host ("  {0} {1}" -f $tag, $label) -ForegroundColor Green
-    Write-Host ("           PingType: {0} -> {1}   PingInterval: {2} -> {3} 秒" -f $oldType, $pingType, $oldInt, $interval)
+    Write-Host ("           保活: PingType {0} -> 2(哑命令)   间隔 {1}分{2}秒 -> {3}分{4}秒" -f $oldType, $oldMin, $oldSecs, $pingMinutes, $pingSecs)
+    Write-Host ("           超时: {0} -> {1} 秒（原来 15 秒太短，弹窗总是抢在前面）" -f $oldTimeout, $timeout)
 }
 
+# 传输队列恢复默认值。早期版本曾把这两项改成 0/1 想避开后台连接，
+# 但实测副作用更糟：EnableQueueByDefault=0 会让复制任务停在队列里等手动点「运行」。
+$iface = 'HKCU:\Software\Martin Prikryl\WinSCP 2\Configuration\Interface'
+if (-not (Test-Path -LiteralPath $iface)) { New-Item -Path $iface -Force | Out-Null }
+$qi = Get-Item -LiteralPath $iface
+$curQ1 = if ($qi.GetValueNames() -contains 'EnableQueueByDefault') { $qi.GetValue('EnableQueueByDefault') } else { '未设置' }
+$curQ2 = if ($qi.GetValueNames() -contains 'QueueTransfersLimit') { $qi.GetValue('QueueTransfersLimit') } else { '未设置' }
+if (-not $DryRun) {
+    New-ItemProperty -LiteralPath $iface -Name 'EnableQueueByDefault' -Value 1 -PropertyType DWord -Force | Out-Null
+    New-ItemProperty -LiteralPath $iface -Name 'QueueTransfersLimit' -Value 2 -PropertyType DWord -Force | Out-Null
+    New-ItemProperty -LiteralPath $iface -Name 'SessionReopenAutoStall' -Value $reopenStallMs -PropertyType DWord -Force | Out-Null
+}
+Write-Host ""
+$tag2 = if ($DryRun) { '[将恢复]' } else { '[已恢复]' }
+Write-Host ("  {0} 传输队列默认值：EnableQueueByDefault {1} -> 1   QueueTransfersLimit {2} -> 2" -f $tag2, $curQ1, $curQ2) -ForegroundColor Green
+Write-Host "           确保复制/修改后直接保存，不留在队列里等手动点运行。" -ForegroundColor Gray
+$curStall = if ($qi.GetValueNames() -contains 'SessionReopenAutoStall') { $qi.GetValue('SessionReopenAutoStall') } else { '未设置(默认60000)' }
+$tag3 = if ($DryRun) { '[将设置]' } else { '[已设置]' }
+Write-Host ("  {0} 操作停滞自动重连：{1} -> {2} 毫秒" -f $tag3, $curStall, $reopenStallMs) -ForegroundColor Green
+Write-Host "           卡住后由 WinSCP 自己重连，等于替你点那一下「重新连接」。" -ForegroundColor Gray
 if ($DryRun) {
     if ($ProtocolLog) {
         Write-Host ""
@@ -147,10 +204,14 @@ $verifyOk = $true
 foreach ($s in $sessions) {
     $item = Get-Item -LiteralPath $s.PSPath
     $t = if ($item.GetValueNames() -contains 'PingType') { $item.GetValue('PingType') } else { '(缺)' }
-    $i = if ($item.GetValueNames() -contains 'PingInterval') { $item.GetValue('PingInterval') } else { '(缺)' }
-    $ok = ($t -eq $pingType) -and ($i -eq $interval)
+    $mn = if ($item.GetValueNames() -contains 'PingInterval') { $item.GetValue('PingInterval') } else { '(缺)' }
+    $sc = if ($item.GetValueNames() -contains 'PingIntervalSecs') { $item.GetValue('PingIntervalSecs') } else { '(缺)' }
+    $to = if ($item.GetValueNames() -contains 'Timeout') { $item.GetValue('Timeout') } else { '(缺)' }
+    $leftover = @($item.GetValueNames() | Where-Object { $_ -in @('SendBuf', 'SshSimple', 'SFTPMaxVersion') })
+    $ok = ($t -eq $pingType) -and ($mn -eq $pingMinutes) -and ($sc -eq $pingSecs) -and
+          ($to -eq $timeout) -and ($leftover.Count -eq 0)
     if (-not $ok) { $verifyOk = $false }
-    Write-Host ("  {0,-42} PingType={1}  PingInterval={2}  {3}" -f $s.PSChildName, $t, $i, $(if ($ok) { 'OK' } else { '不一致' }))
+    Write-Host ("  {0,-38} 保活={1}分{2}秒 Timeout={3}秒 残留={4}  {5}" -f $s.PSChildName, $mn, $sc, $to, $(if ($leftover.Count) { $leftover -join ',' } else { '无' }), $(if ($ok) { 'OK' } else { '不一致' }))
 }
 Write-Host ""
 
@@ -159,9 +220,15 @@ if (-not $verifyOk) {
     exit 3
 }
 
+
 Write-Host "共处理 $($sessions.Count) 项，原值已备份到：$backup"
+Write-Host ""
+Write-Host "写入内容：" -ForegroundColor Cyan
+Write-Host "  1) 每 $pingSecs 秒发送一次空 SSH 数据包 —— 防空闲被回收导致断连"
+Write-Host "  2) Timeout=$timeout 秒                       —— 放宽等待，给自动重连留先手"
+Write-Host "  3) 停滞 $([int]($reopenStallMs/1000)) 秒自动重连          —— 比超时早，弹窗前就把连接换掉"
 Write-Host ""
 Write-Host "下一步：从网页堡垒机重新拉起 WinSCP 即生效（此时不应有 WinSCP 在后台运行）。" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "说明：临时会话的站点高级选项不可编辑，无法在窗口中查看 Keepalives，" -ForegroundColor Gray
+Write-Host "说明：临时会话的站点高级选项不可编辑，无法在窗口中查看这些设置，" -ForegroundColor Gray
 Write-Host "      以实际不再断连为准；也可用 /proto 打开协议日志，看是否出现 SSH_MSG_IGNORE。" -ForegroundColor Gray

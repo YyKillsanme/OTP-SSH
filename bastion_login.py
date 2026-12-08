@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -74,6 +75,8 @@ DEFAULT_CFG = {
     "log_dir": "",
     "host": "",
     "port": "",
+    "expected_ip": "",
+    "host_watch": True,
     "web_login": True,
     "auto_account": "",
     "auto_asset": "",
@@ -1045,30 +1048,95 @@ def stop_feeders() -> None:
     _FEEDERS[:] = []
 
 
+def _iter_processes():
+    """逐个产出 (pid, 进程名, 命令行)。
+
+    wmic 在 Windows 11 24H2 起默认不安装，拿不到数据时回退到 PowerShell。
+    解析交给 csv 模块，避免命令行里的逗号打乱字段。
+    """
+    import csv
+    import io
+
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    text = ""
+    try:
+        out = subprocess.run(
+            ["wmic", "process", "get", "Node,ProcessId,Name,CommandLine", "/format:csv"],
+            capture_output=True, encoding="gbk", errors="replace", timeout=15,
+            creationflags=no_window,
+        )
+        text = (out.stdout or "").strip()
+    except Exception:
+        text = ""
+
+    rows = []
+    source = ""
+    if text and "CommandLine" in text:
+        rows = list(csv.reader(io.StringIO(text)))
+        source = "wmic"
+    else:
+        try:
+            script = ("Get-CimInstance Win32_Process | "
+                      "Select-Object ProcessId,Name,CommandLine | ConvertTo-Csv -NoTypeInformation")
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, encoding="gbk", errors="replace", timeout=25,
+                creationflags=no_window,
+            )
+            rows = list(csv.reader(io.StringIO(out.stdout or "")))
+            source = "powershell"
+        except Exception as exc:
+            log("枚举进程失败: %r" % (exc,))
+            return
+
+    header = None
+    for row in rows:
+        if not row:
+            continue
+        cells = [c.strip() for c in row]
+        if header is None:
+            header = [c.lower() for c in cells]
+            if "processid" not in header:
+                header = None
+            continue
+        record = dict(zip(header, cells))
+        pid = (record.get("processid") or "").strip()
+        if pid.isdigit():
+            yield pid, (record.get("name") or ""), (record.get("commandline") or "")
+    log("进程枚举来源: %s（%d 行）" % (source, len(rows)))
+
+
+# 只清理本工具自己拉起的进程：按进程名判定，避免把"命令行里提到 web_login.py"
+# 的其它进程（编辑器、终端、grep 等）误认为网页登录而杀掉。
+WEB_PROFILE_MARK = "bastionlogin"
+
+
+def _is_our_web_login(name: str, cmdline: str) -> bool:
+    name = (name or "").lower()
+    low = (cmdline or "").lower()
+    if name in ("python.exe", "pythonw.exe", "py.exe", "pyw.exe"):
+        return "web_login.py" in low
+    if name in ("bastionlogin.exe", "bastionlogin"):
+        return "--web-login" in low
+    if name in ("msedge.exe", "chrome.exe", "chromium.exe"):
+        return "browser_profile" in low and WEB_PROFILE_MARK in low
+    return False
+
+
 def stop_web_login() -> int:
     """结束旧的网页登录进程及其浏览器子进程，避免旧窗口残留。"""
     stopped = 0
     try:
-        out = subprocess.run(
-            ["wmic", "process", "get", "ProcessId,Name,CommandLine", "/format:csv"],
-            capture_output=True, encoding="gbk", errors="replace", timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        for line in (out.stdout or "").splitlines():
-            low = line.lower()
-            matched = ("web_login.py" in low or "--web-login" in low
-                       or ("browser_profile" in low and ("msedge" in low or "chrome" in low)))
-            if not matched:
+        for pid, name, cmdline in _iter_processes():
+            if not _is_our_web_login(name, cmdline):
                 continue
-            match = re.search(r",(\d+)\s*$", line)
-            if not match:
-                continue
-            subprocess.run(
-                ["taskkill", "/PID", match.group(1), "/T", "/F"],
+            result = subprocess.run(
+                ["taskkill", "/PID", pid, "/T", "/F"],
                 capture_output=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            stopped += 1
+            if result.returncode == 0:
+                stopped += 1
     except Exception as exc:
         log("停止旧网页登录进程失败: %r" % (exc,))
     return stopped
@@ -1078,6 +1146,10 @@ def start_web_login(cfg: dict) -> str:
     """单独拉起网页门户登录，不依赖 Xshell。"""
     if not (cfg.get("host") or "").strip():
         return "未配置堡垒机主机地址，请先在「设置 → 登录」里填写（如 ris.example.com）"
+    ok, _ips, detail = check_host_resolution(cfg)
+    if not ok:
+        log("网页登录前地址检查未通过：%s" % detail.replace("\n", " "))
+        return detail
     frozen = getattr(sys, "frozen", False)
     web_script = os.path.join(BASE_DIR, "web_login.py")
     if not frozen:
@@ -1113,6 +1185,143 @@ def start_web_login(cfg: dict) -> str:
 
 
 # --------------------------------------------------------------------------
+# 堡垒机地址解析预检
+#
+# 开 VPN 或切换网络时系统 DNS 会被临时接管，域名可能间歇解析到错误地址
+# （实测 ris.testplus.cn 三次里有一次变成 28.0.0.56，TTL 只有 1 秒）。
+# 已建立的 TCP 连接不受影响，所以浏览、下载都正常；但 WinSCP 上传/保存会
+# 另起连接并重新解析，一踩到坏地址就报「服务器异常关闭网络连接」。
+# 这里在拉会话前先解析校对，异常时清 DNS 缓存重试，仍不对就提示用户。
+# --------------------------------------------------------------------------
+_IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+
+
+def _ip_is_private(ip: str) -> bool:
+    """判断是否为内网或回环地址（堡垒机基本都部署在内网）。"""
+    m = _IPV4_RE.match((ip or "").strip())
+    if not m:
+        return False
+    a, b = int(m.group(1)), int(m.group(2))
+    if a in (10, 127):
+        return True
+    if a == 192 and b == 168:
+        return True
+    if a == 172 and 16 <= b <= 31:
+        return True
+    # 169.254.x.x 是链路本地地址，同样属于内网范畴
+    if a == 169 and b == 254:
+        return True
+    return False
+
+
+def split_ip_list(text) -> list:
+    """把「10.1.1.1, 10.1.1.2」这类文本拆成列表。"""
+    if isinstance(text, (list, tuple)):
+        return [str(x).strip() for x in text if str(x).strip()]
+    return [x for x in re.split(r"[,;\s]+", str(text or "").strip()) if x]
+
+
+def flush_dns_cache() -> bool:
+    """清空 Windows DNS 客户端缓存，不需要管理员权限。"""
+    try:
+        ctypes.windll.dnsapi.DnsFlushResolverCache()
+        return True
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["ipconfig", "/flushdns"], capture_output=True, timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return True
+    except Exception as exc:
+        log("清 DNS 缓存失败: %r" % (exc,))
+        return False
+
+
+def resolve_host_ips(host: str, timeout: float = 3.0) -> list:
+    """解析主机名，返回去重后的 IPv4 列表。
+
+    getaddrinfo 没有超时参数，DNS 失灵时可能长时间阻塞，所以放进线程里等。
+    """
+    host = (host or "").strip()
+    if not host:
+        return []
+    found = []
+
+    def work():
+        try:
+            for info in socket.getaddrinfo(host, None, socket.AF_INET):
+                ip = info[4][0]
+                if ip not in found:
+                    found.append(ip)
+        except Exception:
+            pass
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    th.join(timeout)
+    return found
+
+
+def check_host_resolution(cfg: dict, host: str = "", retries: int = 4,
+                          wait: float = 0.8):
+    """解析并校对堡垒机地址，返回 (ok, ips, detail)。
+
+    配置了「期望 IP」就严格比对；未配置时退化为「能解析到内网地址即可」。
+    每次重试前清 DNS 缓存，用来甩掉 VPN 留下的短 TTL 脏记录。
+    """
+    host = (host or cfg.get("host") or "").strip()
+    if not host:
+        return True, [], ""
+    # 主机本身就写成 IP 时不涉及解析
+    if _IPV4_RE.match(host):
+        return True, [host], ""
+
+    expected = split_ip_list(cfg.get("expected_ip") or "")
+    seen = []
+    for attempt in range(max(1, retries)):
+        if attempt:
+            flush_dns_cache()
+            time.sleep(wait)
+        ips = resolve_host_ips(host)
+        if not ips:
+            continue
+        seen = ips
+        if expected:
+            if set(expected) & set(ips):
+                return True, ips, ""
+        elif any(_ip_is_private(x) for x in ips):
+            return True, ips, ""
+
+    if not seen:
+        return False, [], (
+            "无法解析堡垒机地址：%s\n\n"
+            "网络可能已断开，或本机 DNS 不可用。\n\n"
+            "排查：在 CMD 里执行  ping %s  看是否通。" % (host, host))
+
+    if expected:
+        detail = (
+            "堡垒机地址解析异常：\n\n"
+            "  %s\n"
+            "  期望：%s\n"
+            "  实际：%s\n\n"
+            "已清空 DNS 缓存重试 %d 次仍不一致，通常是 VPN 或其它网络\n"
+            "接管了 DNS。建议断开 VPN 后重试。\n\n"
+            "若期望地址本身填错了，可在「设置 → 登录 → 期望 IP」里改。"
+            % (host, "、".join(expected), "、".join(seen), retries))
+    else:
+        detail = (
+            "堡垒机地址解析到公网地址：\n\n"
+            "  %s -> %s\n\n"
+            "已清空 DNS 缓存重试 %d 次。堡垒机通常部署在内网，解析到公网\n"
+            "地址多半是 VPN 或其它网络接管了 DNS，建议断开 VPN 后重试。\n\n"
+            "若本机堡垒机确实用公网地址，可在「设置 → 登录 → 期望 IP」里\n"
+            "填上该地址，之后就不会再提示。"
+            % (host, "、".join(seen), retries))
+    return False, seen, detail
+
+
+# --------------------------------------------------------------------------
 # WinSCP 保活（堡垒机网页拉起的临时会话只继承「默认设置」）
 #
 # 堡垒机用命令行临时会话启动 WinSCP，不加载任何已保存会话，只继承默认设置。
@@ -1120,8 +1329,54 @@ def start_web_login(cfg: dict) -> str:
 # 因此必须在 WinSCP 未运行时写入。
 # --------------------------------------------------------------------------
 WINSCP_SESSIONS_KEY = r"Software\Martin Prikryl\WinSCP 2\Sessions"
-WINSCP_PING_TYPE = "Null"      # WinSCP 内建枚举 "Off;Null;Dummy"
-WINSCP_PING_INTERVAL = 30
+# 实测 WinSCP 6.1.2 的存储格式（写错会导致它静默回退成 Off）：
+#   PingType        REG_DWORD  0=关闭 1=发送空 SSH 数据包 2=发送哑命令
+#   PingInterval    REG_DWORD  分钟部分
+#   PingIntervalSecs REG_DWORD 秒部分，实际间隔 = 分钟*60 + 秒
+# 只写 PingInterval=30 会被当成 30 分钟；字符串 "Null" 直接无效。
+#
+# 必须用 2（哑命令）而不是 1（空包）。官方文档原话：
+#   "Some servers may be configured not to count these packets as data and thus
+#    they will still disconnect clients sending them."
+# 齐治堡垒机就是这种——空包它不认，挂一小时不操作照样把会话掐掉，
+# 表现为回来一操作就弹「无通信」。而 PingType=2 在 SFTP 下执行的是
+# realpath("/")，是真实的协议请求，服务器会认定为活跃。
+WINSCP_PING_TYPE = 2
+WINSCP_PING_MINUTES = 0
+WINSCP_PING_SECS = 30
+
+# 兜底：万一保活还是没拦住，也别让弹窗打断操作。
+# 超时放宽到 60 秒、停滞 30 秒自动重连——重连比超时早，弹窗来不及出现。
+# 试过 WinSCP 官方建议的 SendBuf=0 + SshSimple=0，也试过把 SFTP 降到 v3，
+# 都没能避免，已清理掉。
+WINSCP_STABILITY = (
+    # 默认 15 秒太短，弹窗总是抢在自动重连之前跳出来；放宽到 60 秒，
+    # 给下面的「停滞 30 秒自动重连」留出先手。
+    # 注意：官方文档写 Timeout=0 表示禁用超时，但 6.1.2 实测是「0 秒就超时」，
+    #       连接阶段每一小步都立刻判超时，表现为卡在「寻找主机…」无限重试。
+    #       千万别填 0。
+    ("Timeout", 60),
+)
+
+# 「操作停滞自动重连」：停滞超过这个毫秒数就自己重建连接，不用等人点。
+# 注册表默认 60000，正好和 Timeout 的 60 秒撞在一起，弹窗总是抢先出现；
+# 调到 30 秒就能在弹窗前把连接换掉——也就是用户手动做的那一下「重新连接」。
+# 这项在 Configuration\Interface 下，属全局设置，对网页拉起的临时会话同样生效。
+WINSCP_IFACE_KEY = r"Software\Martin Prikryl\WinSCP 2\Configuration\Interface"
+WINSCP_REOPEN_STALL_MS = 30000
+
+# 早期版本试过这三项想避免卡顿，实测无效且 SendBuf=0 会拖慢传输，
+# 设置时一并清掉，回到 WinSCP 默认。
+WINSCP_UNUSED_KEYS = ("SendBuf", "SshSimple", "SFTPMaxVersion")
+
+# 传输队列恢复默认值。
+# 早期版本曾把这两项改成 0/1 想避免 WinSCP 另起后台连接，但实测副作用更糟：
+# EnableQueueByDefault=0 会让复制任务停在队列里等手动点「运行」，不再直接保存。
+# 因此这里只做「恢复默认」，不再改动用户原有的队列行为。
+WINSCP_QUEUE_DEFAULTS = (
+    ("EnableQueueByDefault", 1),
+    ("QueueTransfersLimit", 2),
+)
 
 
 def winscp_pids():
@@ -1164,7 +1419,7 @@ def _winscp_targets():
 
 
 def winscp_keepalive_state() -> str:
-    """读取默认设置的保活状态，用于界面展示。"""
+    """读取默认设置的保活与传输稳定状态，用于界面展示。"""
     import winreg
 
     try:
@@ -1182,14 +1437,26 @@ def winscp_keepalive_state() -> str:
                         for j in range(winreg.QueryInfoKey(sub)[1])}
     except Exception:
         return "未检测到 WinSCP"
-    if vals.get("PingType") == WINSCP_PING_TYPE and vals.get("PingInterval") == WINSCP_PING_INTERVAL:
-        return "已启用（%s / %d 秒）" % (WINSCP_PING_TYPE, WINSCP_PING_INTERVAL)
-    return "未启用"
+    ping_ok = (vals.get("PingType") == WINSCP_PING_TYPE
+               and vals.get("PingInterval") == WINSCP_PING_MINUTES
+               and vals.get("PingIntervalSecs") == WINSCP_PING_SECS)
+    stable_ok = all(vals.get(k) == v for k, v in WINSCP_STABILITY)
+    if ping_ok and stable_ok:
+        return "已启用（每 %d 秒发保活命令，超时 %d 秒，停滞 %d 秒自动重连）" % (
+            WINSCP_PING_SECS, dict(WINSCP_STABILITY)["Timeout"],
+            WINSCP_REOPEN_STALL_MS // 1000)
+    if ping_ok:
+        return "保活已启用（每 %d 秒），传输稳定参数未生效" % WINSCP_PING_SECS
+    if vals.get("PingType") in (0, None):
+        return "未启用"
+    return "配置异常（需重新设置）"
 
 
-def apply_winscp_keepalive():
-    """把保活写入默认设置与所有会话并回读校验，返回 (成功, 说明)。"""
+def apply_winscp_keepalive(cfg: dict = None):
+    """写入保活、超时与操作停滞自动重连，并回读校验，返回 (成功, 说明)。"""
     import winreg
+
+    stability = list(WINSCP_STABILITY)
 
     try:
         targets = _winscp_targets()
@@ -1206,8 +1473,25 @@ def apply_winscp_keepalive():
         path = WINSCP_SESSIONS_KEY + "\\" + name
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, "PingType", 0, winreg.REG_SZ, WINSCP_PING_TYPE)
-                winreg.SetValueEx(key, "PingInterval", 0, winreg.REG_DWORD, WINSCP_PING_INTERVAL)
+                winreg.SetValueEx(key, "PingType", 0, winreg.REG_DWORD, WINSCP_PING_TYPE)
+                winreg.SetValueEx(key, "PingInterval", 0, winreg.REG_DWORD, WINSCP_PING_MINUTES)
+                winreg.SetValueEx(key, "PingIntervalSecs", 0, winreg.REG_DWORD, WINSCP_PING_SECS)
+                # 早期版本误写过一个单数形式的键，留着会让 WinSCP 混淆
+                try:
+                    winreg.DeleteValue(key, "PingIntervalSec")
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+                for opt, value in stability:
+                    winreg.SetValueEx(key, opt, 0, winreg.REG_DWORD, value)
+                for opt in WINSCP_UNUSED_KEYS:
+                    try:
+                        winreg.DeleteValue(key, opt)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
             written.append(name)
         except Exception as exc:
             failed.append("%s(%r)" % (name, exc))
@@ -1218,8 +1502,12 @@ def apply_winscp_keepalive():
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
                 ping_type = winreg.QueryValueEx(key, "PingType")[0]
-                ping_interval = winreg.QueryValueEx(key, "PingInterval")[0]
-            if ping_type != WINSCP_PING_TYPE or ping_interval != WINSCP_PING_INTERVAL:
+                ping_minutes = winreg.QueryValueEx(key, "PingInterval")[0]
+                ping_secs = winreg.QueryValueEx(key, "PingIntervalSecs")[0]
+                stable = {opt: winreg.QueryValueEx(key, opt)[0] for opt, _ in stability}
+            if (ping_type != WINSCP_PING_TYPE or ping_minutes != WINSCP_PING_MINUTES
+                    or ping_secs != WINSCP_PING_SECS
+                    or any(stable[opt] != value for opt, value in stability)):
                 bad.append(name)
         except Exception:
             bad.append(name)
@@ -1232,10 +1520,200 @@ def apply_winscp_keepalive():
             detail.append("回读不一致：%s" % ", ".join(bad))
         return False, "；".join(detail)
 
-    log("WinSCP 保活已设置：%d 项，PingType=%s PingInterval=%d"
-        % (len(written), WINSCP_PING_TYPE, WINSCP_PING_INTERVAL))
-    return True, "已写入 %d 项（默认设置 + 已保存会话）\nPingType=%s，PingInterval=%d 秒" % (
-        len(written), WINSCP_PING_TYPE, WINSCP_PING_INTERVAL)
+    # 把队列设置恢复成默认值（旧版本曾改成 0/1，会导致复制不自动开始）
+    queue_note = ""
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WINSCP_IFACE_KEY,
+                                0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as key:
+            changed = []
+            for name, value in WINSCP_QUEUE_DEFAULTS:
+                try:
+                    current = winreg.QueryValueEx(key, name)[0]
+                except FileNotFoundError:
+                    current = None
+                if current != value:
+                    winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value)
+                    changed.append("%s(%s->%d)" % (name, current, value))
+            # 停滞自动重连：调小到 30 秒，让它抢在 Timeout 弹窗之前把连接换掉
+            try:
+                cur_stall = winreg.QueryValueEx(key, "SessionReopenAutoStall")[0]
+            except FileNotFoundError:
+                cur_stall = None
+            if cur_stall != WINSCP_REOPEN_STALL_MS:
+                winreg.SetValueEx(key, "SessionReopenAutoStall", 0, winreg.REG_DWORD,
+                                  WINSCP_REOPEN_STALL_MS)
+                changed.append("SessionReopenAutoStall(%s->%d)" % (cur_stall, WINSCP_REOPEN_STALL_MS))
+        if changed:
+            queue_note = "\n\n已写入全局设置：%s" % "、".join(changed)
+    except Exception as exc:
+        log("写入 WinSCP 全局设置失败: %r" % (exc,))
+
+    log("WinSCP 保活已设置：%d 项，PingType=%d PingInterval=%d分%d秒，%s，停滞重连=%d毫秒%s"
+        % (len(written), WINSCP_PING_TYPE, WINSCP_PING_MINUTES, WINSCP_PING_SECS,
+           "、".join("%s=%d" % (k, v) for k, v in stability),
+           WINSCP_REOPEN_STALL_MS, queue_note))
+    return True, (
+        "已写入 %d 项（默认设置 + 已保存会话）\n\n"
+        "· 每 %d 秒执行一次保活命令（path 规范化，防堡垒机把空闲会话掐掉）\n"
+        "· 超时从 15 秒放宽到 %d 秒（原来的 15 秒太短，弹窗总是抢在前面）\n"
+        "· 传输停滞 %d 秒自动重连 —— 它比超时早，弹窗来不及出现就把连接换掉了\n\n"
+        "卡住后最多等 %d 秒，WinSCP 会自己重建连接接着做，正常情况下你只会看到"
+        "标题栏闪一下。%s"
+        % (len(written), WINSCP_PING_SECS, dict(WINSCP_STABILITY)["Timeout"],
+           WINSCP_REOPEN_STALL_MS // 1000, WINSCP_REOPEN_STALL_MS // 1000, queue_note))
+
+
+# --------------------------------------------------------------------------
+# WinSCP 会话接力
+#
+# 堡垒机网页点「WinSCP」时，实际是让本地执行：
+#   winscp.exe sftp://账号:<票据>@堡垒机:22 /sessionname=<资产名>
+# 票据是 Base64 的 "OTP:<token> ID:<资产id> NAME:<账号>"，绑定了目标和账号。
+# 实测同一张票据可以重复登录（隔 71 分钟再连仍是 Access granted），
+# 所以断开后不必回网页重点，用记住的票据直接重开即可。
+# 票据等同密码，落盘前用 DPAPI 加密（换机时回退到可移植加密）。
+# --------------------------------------------------------------------------
+WINSCP_URL_RE = re.compile(r"sftp://[^\s\"]+", re.I)
+WINSCP_REOPEN_FILE = os.path.join(BASE_DIR, "winscp_session.dat")
+
+
+def find_winscp_exe(preferred: str = "") -> str:
+    """定位 WinSCP.exe：优先用调用方给的路径，其次查卸载项里的安装目录。"""
+    if preferred and os.path.isfile(preferred):
+        return preferred
+    try:
+        import winreg
+
+        subs = (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\winscp3_is1",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\winscp3_is1",
+        )
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for sub in subs:
+                try:
+                    with winreg.OpenKey(root, sub) as key:
+                        loc = winreg.QueryValueEx(key, "InstallLocation")[0]
+                except Exception:
+                    continue
+                exe = os.path.join(loc, "WinSCP.exe")
+                if os.path.isfile(exe):
+                    return exe
+    except Exception:
+        pass
+    return ""
+
+
+def winscp_live_sessions():
+    """从运行中的 WinSCP 进程命令行里提取票据会话。"""
+    found = []
+    for _pid, name, cmdline in _iter_processes():
+        if (name or "").lower() != "winscp.exe":
+            continue
+        m = WINSCP_URL_RE.search(cmdline or "")
+        if not m:
+            continue
+        sm = re.search(r"/sessionname=(?:\"([^\"]*)\"|(\S+))", cmdline or "", re.I)
+        em = re.search(r"\"([^\"]*winscp\.exe)\"|(\S*winscp\.exe)", cmdline or "", re.I)
+        found.append({
+            "url": m.group(0),
+            "name": (sm.group(1) or sm.group(2) or "") if sm else "",
+            "exe": (em.group(1) or em.group(2) or "") if em else "",
+        })
+    return found
+
+
+def save_winscp_sessions(sessions) -> None:
+    # 同一张票反复点按钮时不刷新时间戳，这样界面上显示的是「这张票记住多久了」
+    old = {s.get("url"): s.get("saved_at") for s in load_winscp_sessions()}
+    now = int(time.time())
+    data = []
+    for s in sessions:
+        item = dict(s)
+        item["saved_at"] = old.get(item.get("url")) or now
+        data.append(item)
+    payload = json.dumps(data, ensure_ascii=False)
+    try:
+        blob = dpapi_encrypt(payload)
+    except Exception:
+        blob = portable_encrypt(payload)
+    with open(WINSCP_REOPEN_FILE, "w", encoding="utf-8") as f:
+        f.write(blob)
+
+
+def load_winscp_sessions():
+    if not os.path.isfile(WINSCP_REOPEN_FILE):
+        return []
+    try:
+        with open(WINSCP_REOPEN_FILE, "r", encoding="utf-8") as f:
+            blob = f.read().strip()
+        if not blob:
+            return []
+        try:
+            payload = dpapi_decrypt(blob)
+        except Exception:
+            payload = portable_decrypt(blob)
+        data = json.loads(payload)
+        return data if isinstance(data, list) else []
+    except Exception as exc:
+        log("读取 WinSCP 会话缓存失败: %r" % (exc,))
+        return []
+
+
+def winscp_reopen() -> str:
+    """WinSCP 在跑就记住票据，不在跑就用记住的票据重开。"""
+    live = winscp_live_sessions()
+    if live:
+        try:
+            save_winscp_sessions(live)
+        except Exception as exc:
+            log("保存 WinSCP 票据失败: %r" % (exc,))
+            return "保存票据失败：%s" % exc
+        names = "、".join(s["name"] for s in live if s["name"]) or "未命名会话"
+        log("已记住 %d 个 WinSCP 会话票据" % len(live))
+        return ("已记住当前 %d 个会话的票据：\n  %s\n\n"
+                "WinSCP 断开或关掉后，再点这个按钮即可直接重开，不用回网页重点。"
+                % (len(live), names))
+
+    saved = load_winscp_sessions()
+    if not saved:
+        return ("没有可用的票据。\n\n"
+                "请先从堡垒机网页打开一次 WinSCP，再点这个按钮——\n"
+                "它会从正在运行的 WinSCP 里把票据记下来。")
+
+    opened = 0
+    failed = []
+    for item in saved:
+        exe = find_winscp_exe(item.get("exe") or "")
+        if not exe:
+            failed.append("%s(找不到 WinSCP.exe)" % (item.get("name") or "会话"))
+            continue
+        args = [exe, item.get("url") or ""]
+        if item.get("name"):
+            args.append("/sessionname=" + item["name"])
+        try:
+            subprocess.Popen(args, close_fds=True)
+            opened += 1
+        except Exception as exc:
+            failed.append("%s(%r)" % (item.get("name") or "会话", exc))
+
+    stamps = [s.get("saved_at") or 0 for s in saved]
+    age = ""
+    if any(stamps):
+        mins = int((time.time() - min(x for x in stamps if x)) / 60) if any(stamps) else 0
+        age = ("这张票是 %d 小时 %d 分钟前记住的。" % (mins // 60, mins % 60)
+               if mins >= 60 else "这张票是 %d 分钟前记住的。" % mins)
+
+    if opened:
+        log("已用缓存的票据重开 %d 个 WinSCP 会话" % opened)
+        note = ""
+        if failed:
+            note = "\n\n未成功：%s" % "、".join(failed)
+        return ("已重开 %d 个 WinSCP 会话。\n\n%s\n"
+                "堡垒机票据有独立有效期（实测一张票隔 100 分钟仍可用，上限未公开）。\n"
+                "若窗口提示认证失败或一直连不上，就是票过期了——回网页重新打开一次\n"
+                "WinSCP，再点这个按钮把它重新记住即可。%s" % (opened, age, note))
+    log("重开 WinSCP 全部失败: %s" % "、".join(failed))
+    return "重开 WinSCP 失败：%s" % "、".join(failed)
 
 
 def _make_slot_script(index: int, delay: int) -> str:
@@ -1643,6 +2121,8 @@ def run_gui():
         logdir_var = tk.StringVar(value=cfg.get("log_dir", ""))
         keep_var = tk.BooleanVar(value=bool(cfg.get("tcp_keepalive", False)))
         fill_pwd_var = tk.BooleanVar(value=bool(cfg.get("ssh_fill_password", False)))
+        expected_var = tk.StringVar(value=cfg.get("expected_ip") or "")
+        watch_var = tk.BooleanVar(value=bool(cfg.get("host_watch", True)))
 
         browser_choices = [
             "自动（Edge → Chrome → 自带 Chromium）",
@@ -1682,14 +2162,22 @@ def run_gui():
         ttk.Label(g1, text="端口").grid(row=0, column=2, sticky="e", **pad)
         ttk.Entry(g1, textvariable=port_var, width=8).grid(row=0, column=3, sticky="w", **pad)
 
-        ttk.Label(g1, text="账号").grid(row=1, column=0, sticky="e", **pad)
-        ttk.Entry(g1, textvariable=user_var).grid(row=1, column=1, columnspan=3, sticky="ew", **pad)
+        ttk.Label(g1, text="期望 IP").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(g1, textvariable=expected_var).grid(row=1, column=1, columnspan=2, sticky="ew", **pad)
+        ttk.Checkbutton(g1, text="地址监控", variable=watch_var).grid(
+            row=1, column=3, sticky="w", **pad)
+        ttk.Label(g1, text="期望 IP 留空则只校验能否解析到内网地址；填写后严格比对，多个用逗号分隔",
+                  font=("Microsoft YaHei UI", 8), foreground="#888").grid(
+            row=2, column=1, columnspan=3, sticky="w", padx=8)
 
-        ttk.Label(g1, text="口令").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Label(g1, text="账号").grid(row=3, column=0, sticky="e", **pad)
+        ttk.Entry(g1, textvariable=user_var).grid(row=3, column=1, columnspan=3, sticky="ew", **pad)
+
+        ttk.Label(g1, text="口令").grid(row=4, column=0, sticky="e", **pad)
         pwd_entry = ttk.Entry(g1, textvariable=pwd_var, show="\u2022")
-        pwd_entry.grid(row=2, column=1, columnspan=2, sticky="ew", **pad)
+        pwd_entry.grid(row=4, column=1, columnspan=2, sticky="ew", **pad)
         pwd_btn = ttk.Button(g1, text="显示", width=6)
-        pwd_btn.grid(row=2, column=3, sticky="w", padx=6)
+        pwd_btn.grid(row=4, column=3, sticky="w", padx=6)
 
         def toggle_pwd():
             if pwd_btn["text"] == "显示":
@@ -1868,6 +2356,8 @@ def run_gui():
             cfg["algo"] = algo_var.get()
             cfg["host"] = host_var.get().strip()
             cfg["port"] = port_var.get().strip()
+            cfg["expected_ip"] = expected_var.get().strip()
+            cfg["host_watch"] = bool(watch_var.get())
             cfg["username"] = user_var.get().strip()
             pwd = pwd_var.get()
             cfg["password_enc"] = dpapi_encrypt(pwd) if pwd else ""
@@ -1893,6 +2383,7 @@ def run_gui():
                 return
             set_log_dir(cfg)
             log_var.set("日志：%s" % log_path())
+            watch["last"] = 0.0
             refresh_code()
             refresh_account()
             win.destroy()
@@ -1919,6 +2410,14 @@ def run_gui():
         status_var.set(start_web_login(cfg))
 
     def on_winscp_keepalive():
+        hok, hips, hdetail = check_host_resolution(cfg)
+        if not hok:
+            if not messagebox.askyesno(
+                    "堡垒机地址解析异常",
+                    hdetail + "\n\n是否仍然继续设置保活？"):
+                status_var.set("已取消：请先解决地址解析问题")
+                return
+            log("用户忽略地址解析异常继续设置保活：%s" % "、".join(hips))
         pids = winscp_pids()
         if pids:
             if not messagebox.askyesno(
@@ -1938,16 +2437,58 @@ def run_gui():
                 messagebox.showwarning("仍有关闭失败的进程",
                                        "部分 WinSCP 进程未能结束，请手动关闭后重试。")
                 return
-        ok, detail = apply_winscp_keepalive()
+        ok, detail = apply_winscp_keepalive(cfg)
         if ok:
             status_var.set("WinSCP 保活：%s" % winscp_keepalive_state())
             messagebox.showinfo(
                 "WinSCP 保活已设置",
                 detail + "\n\n"
-                "从网页堡垒机重新拉起 WinSCP 即可生效，之后长时间不操作不会再被断开。")
+                "从网页堡垒机重新拉起 WinSCP 即可生效。\n\n"
+                "说明：关闭缓冲优化后大文件传输速度可能略降，这是 WinSCP 官方\n"
+                "针对「主机超过 15 秒无通信」给出的建议配置。")
         else:
             status_var.set("WinSCP 保活设置失败")
             messagebox.showerror("WinSCP 保活设置失败", detail)
+
+    def on_check_host():
+        host = (cfg.get("host") or "").strip()
+        if not host:
+            sess = find_session(cfg.get("session") or "")
+            host = (read_session_fields(sess).get("Host") or "").strip() if sess else ""
+        if not host:
+            messagebox.showinfo(
+                "地址检查",
+                "还没有堡垒机主机地址。\n\n请先在「设置 → 登录 → 主机」里填写。")
+            return
+        status_var.set("正在检查 %s …" % host)
+        root.update_idletasks()
+        ok, ips, detail = check_host_resolution(cfg)
+        expected = split_ip_list(cfg.get("expected_ip") or "")
+        if ok:
+            if not ips:
+                text = "地址检查通过：%s 本身就是 IP，无需解析。" % host
+            else:
+                text = "堡垒机地址正常：\n\n  %s -> %s\n" % (host, "、".join(ips))
+                if expected:
+                    text += "\n与「期望 IP」一致。"
+                else:
+                    text += ("\n未配置「期望 IP」，只校验了能否解析到内网地址。\n"
+                             "需要严格校验时可在「设置 → 登录 → 期望 IP」里填写。")
+            status_var.set("地址检查通过")
+            log("地址检查通过：%s -> %s" % (host, "、".join(ips) or host))
+            messagebox.showinfo("地址检查", text)
+        else:
+            status_var.set("地址检查异常")
+            log("地址检查异常：%s" % detail.replace("\n", " "))
+            messagebox.showwarning("地址检查", detail)
+
+    def on_winscp_reopen():
+        status_var.set("正在读取 WinSCP 会话…")
+        root.update_idletasks()
+        msg = winscp_reopen()
+        first = (msg.splitlines() or [""])[0]
+        status_var.set(first)
+        messagebox.showinfo("WinSCP 会话接力", msg)
 
     ttk.Button(btn_frame, text="Xshell 登录", width=12, command=on_login).pack(side=tk.LEFT, padx=5)
     ttk.Label(btn_frame, text="会话数").pack(side=tk.LEFT, padx=(8, 2))
@@ -1962,20 +2503,94 @@ def run_gui():
 
     status_label = ttk.Label(root, textvariable=status_var, style="Status.TLabel",
                              wraplength=int(460 * scale), justify="center")
-    status_label.pack(pady=12)
+    status_label.pack(pady=(10, 2))
+
+    host_note_var = tk.StringVar(value="")
+    host_note = ttk.Label(root, textvariable=host_note_var,
+                          font=("Microsoft YaHei UI", 8), foreground="#888")
+    host_note.pack(pady=(0, 8))
 
     def on_resize(event):
         if event.widget is root:
-            status_label.configure(wraplength=max(300, event.width - int(60 * scale)))
+            wrap = max(300, event.width - int(60 * scale))
+            status_label.configure(wraplength=wrap)
+            host_note.configure(wraplength=wrap)
 
     root.bind("<Configure>", on_resize)
+
+    bottom = ttk.Frame(root)
+    bottom.pack(side=tk.BOTTOM, fill="x", padx=8, pady=(0, 4))
+    ttk.Button(bottom, text="地址检查", width=9, command=on_check_host).pack(side=tk.RIGHT)
+    ttk.Button(bottom, text="重开 WinSCP", width=12,
+               command=on_winscp_reopen).pack(side=tk.RIGHT, padx=(0, 6))
     log_var = tk.StringVar(value="日志：%s" % log_path())
-    ttk.Label(root, textvariable=log_var, font=("Microsoft YaHei UI", 7),
-              foreground="#999").pack(side=tk.BOTTOM, pady=4)
+    ttk.Label(bottom, textvariable=log_var, font=("Microsoft YaHei UI", 7),
+              foreground="#999").pack(side=tk.LEFT)
+
+    # 每 30 秒在后台轻量解析一次，异常就标红。VPN 接管 DNS 是间歇性的，
+    # 等用户上传文件失败再查就晚了，这里让它自己冒出来。
+    # baseline 记录本次运行首次解析到的内网地址，之后解析结果与它不符就报警，
+    # 这样用户不填「期望 IP」也能发现中途被 VPN 换掉的地址。
+    watch = {"busy": False, "last": 0.0, "baseline": {}}
+
+    def watch_tick():
+        if watch["busy"] or not cfg.get("host_watch", True):
+            return
+        now = time.monotonic()
+        if watch["last"] and now - watch["last"] < 30:
+            return
+        watch["last"] = now
+        sess = find_session(cfg.get("session") or "")
+        fields = read_session_fields(sess) if sess else {}
+        host = (cfg.get("host") or fields.get("Host") or "").strip()
+        if not host or _IPV4_RE.match(host):
+            host_note_var.set("")
+            return
+        expected = split_ip_list(cfg.get("expected_ip") or "")
+        watch["busy"] = True
+
+        def finish(ips):
+            watch["busy"] = False
+            if not root.winfo_exists():
+                return
+            private = [x for x in ips if _ip_is_private(x)]
+            good = False
+            if not ips:
+                text = "⚠ %s 无法解析，网络可能已断开" % host
+            elif expected:
+                good = bool(set(expected) & set(ips))
+                text = ("✓ %s -> %s" % (host, "、".join(ips))) if good else (
+                    "⚠ %s -> %s（期望 %s）" % (host, "、".join(ips), "、".join(expected)))
+            elif private:
+                base = watch["baseline"].get(host.lower())
+                if base is None:
+                    watch["baseline"][host.lower()] = list(private)
+                    good = True
+                    text = "✓ %s -> %s" % (host, "、".join(ips))
+                elif set(base) & set(ips):
+                    good = True
+                    text = "✓ %s -> %s" % (host, "、".join(ips))
+                else:
+                    text = "⚠ %s 地址变了：%s -> %s" % (
+                        host, "、".join(base), "、".join(ips))
+            else:
+                text = "⚠ %s -> %s 像是公网地址，VPN 可能接管了 DNS" % (host, "、".join(ips))
+            host_note.configure(foreground="#888" if good else "#c00")
+            host_note_var.set(text)
+
+        def work():
+            ips = resolve_host_ips(host)
+            try:
+                root.after(0, lambda: finish(ips))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
 
     def tick():
         if root.winfo_exists():
             refresh_code()
+            watch_tick()
             root.after(1000, tick)
 
     tick()
@@ -2002,12 +2617,56 @@ def selftest():
     print("  算法选项                     %s  %s"
           % (",".join(ALGO_CHOICES), "PASS" if algo_ok else "FAIL"))
 
+    print("== 地址解析自检 ==")
+    ok_all = algo_ok
+    private_cases = [
+        ("10.11.32.244", True), ("28.0.0.56", False), ("192.168.1.1", True),
+        ("172.16.0.1", True), ("172.32.0.1", False), ("127.0.0.1", True),
+        ("169.254.1.1", True), ("8.8.8.8", False), ("", False),
+    ]
+    for ip, want in private_cases:
+        got = _ip_is_private(ip)
+        print("  内网判定 %-14s expect=%-5s got=%-5s %s"
+              % (ip or "''", want, got, "PASS" if got == want else "FAIL"))
+        ok_all = ok_all and got == want
+
+    skip_ok, skip_ips, _ = check_host_resolution({"host": ""})
+    print("  未配置主机时跳过                 %s" % ("PASS" if skip_ok and not skip_ips else "FAIL"))
+    ok_all = ok_all and skip_ok and not skip_ips
+
+    ip_ok, ip_ips, _ = check_host_resolution({"host": "10.11.32.244"})
+    print("  主机写成 IP 时直接放行           %s (%s)"
+          % ("PASS" if ip_ok and ip_ips == ["10.11.32.244"] else "FAIL", ip_ips))
+    ok_all = ok_all and ip_ok and ip_ips == ["10.11.32.244"]
+
+    got = split_ip_list("10.1.1.1, 10.1.1.2;10.1.1.3")
+    want = ["10.1.1.1", "10.1.1.2", "10.1.1.3"]
+    print("  期望 IP 列表拆分                 %s (%s)"
+          % ("PASS" if got == want else "FAIL", got))
+    ok_all = ok_all and got == want
+
+    print("== WinSCP 参数自检 ==")
+    want_stable = {"Timeout": 60}
+    got_stable = dict(WINSCP_STABILITY)
+    print("  传输稳定参数 %-34s %s"
+          % (got_stable, "PASS" if got_stable == want_stable else "FAIL"))
+    ok_all = ok_all and got_stable == want_stable
+    timeout_ok = got_stable.get("Timeout", 0) > 0
+    print("  Timeout 必须 > 0（0 会变成 0 秒超时） %s" % ("PASS" if timeout_ok else "FAIL"))
+    ok_all = ok_all and timeout_ok
+    stall_ok = WINSCP_REOPEN_STALL_MS == 30000
+    print("  停滞自动重连 30 秒              %s" % ("PASS" if stall_ok else "FAIL"))
+    ok_all = ok_all and stall_ok
+    keepalive_ok = (WINSCP_PING_TYPE == 2 and WINSCP_PING_MINUTES * 60
+                    + WINSCP_PING_SECS == 30)
+    print("  保活 30 秒（类型=哑命令）        %s" % ("PASS" if keepalive_ok else "FAIL"))
+    ok_all = ok_all and keepalive_ok
+
     print("== TOTP 自检（RFC 6238 官方测试向量）==")
     secret_ascii = "12345678901234567890"
     secret_b32 = base64.b32encode(secret_ascii.encode()).decode()
     print("seed(base32) =", secret_b32)
     vectors = [(59, "94287082"), (1111111109, "07081804"), (1234567890, "89005924")]
-    ok_all = algo_ok
     for ts, expect in vectors:
         counter = ts // 30
         digest = hmac.new(secret_ascii.encode(), struct.pack(">Q", counter), hashlib.sha1).digest()
