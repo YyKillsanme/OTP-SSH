@@ -84,6 +84,7 @@ DEFAULT_CFG = {
     "asset_prompt": "",
     "asset_delay": 0,
     "tcp_keepalive": False,
+    "winscp_auto_reconnect": True,
 }
 
 
@@ -1936,6 +1937,118 @@ def winscp_reopen() -> str:
     return "重开 WinSCP 失败：%s" % "、".join(failed)
 
 
+# --------------------------------------------------------------------------
+# WinSCP 卡死弹窗自动处理
+#
+# 堡垒机的 SFTP 通道会偶发僵死：某次 READ 发出后服务器不再应答，但 TCP 连接
+# 本身仍是通的。WinSCP 的「停滞自动重连」看的是连接层状态，因此不会触发；
+# 只有应用层 Timeout 能发现，表现为弹出「主机超过 N 秒无通信」对话框。
+#
+# 该对话框静止 60 秒后会自行选择「否」→ 关闭连接 → 5 秒后自动重连，
+# 全程虽无需人工，但要等 80 秒左右。这里直接替用户点掉「中止」，
+# 把恢复时间压缩到「Timeout + 5 秒」。
+# --------------------------------------------------------------------------
+WINSCP_DIALOG_HINTS = ("没有连通主机", "无通信", "not communicating")
+WINSCP_ABORT_TEXTS = ("中止", "abort")
+BM_CLICK = 0x00F5
+
+
+def _win_enum_top_windows():
+    """枚举可见的顶层窗口，返回 [(hwnd, 标题, 类名)]。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    items = []
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls, 256)
+            items.append((hwnd, buf.value, cls.value))
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(proc(_cb), 0)
+    except Exception:
+        return []
+    return items
+
+
+def _win_enum_child_texts(hwnd):
+    """枚举子控件，返回 [(hwnd, 类名, 文字)]。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    items = []
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(child, _lparam):
+        try:
+            length = user32.GetWindowTextLengthW(child)
+            buf = ctypes.create_unicode_buffer(max(length, 1) + 1)
+            user32.GetWindowTextW(child, buf, length + 1)
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(child, cls, 256)
+            items.append((child, cls.value, buf.value))
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumChildWindows(hwnd, proc(_cb), 0)
+    except Exception:
+        return []
+    return items
+
+
+def winscp_dismiss_stalled() -> int:
+    """检测并关闭 WinSCP 的「无通信」对话框，返回处理的对话框数量。
+
+    只在对话框文字包含「没有连通主机 / 无通信」时才动作，避免误点其它对话框
+    （例如重连阶段的「等待服务端应答时发生超时」提示不匹配，不会被动）。
+    点击「中止」后 WinSCP 会按 SessionReopenAuto 的间隔自动重连。
+    """
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    handled = 0
+    for hwnd, title, cls in _win_enum_top_windows():
+        # WinSCP 的提示框类名固定为 #32770
+        if cls != "#32770":
+            continue
+        if "winscp" not in (title or "").lower():
+            continue
+        children = _win_enum_child_texts(hwnd)
+        blob = " ".join((text or "").lower() for _h, _c, text in children)
+        if not any(hint.lower() in blob for hint in WINSCP_DIALOG_HINTS):
+            continue
+        target = None
+        for chwnd, ccls, text in children:
+            low = (text or "").lower().strip()
+            if ccls.lower() == "button" and any(t.lower() in low for t in WINSCP_ABORT_TEXTS):
+                target = chwnd
+                break
+        if target is None:
+            continue
+        try:
+            user32.PostMessageW(target, BM_CLICK, 0, 0)
+            handled += 1
+            log("已自动点击 WinSCP「中止」并触发重连")
+        except Exception as exc:
+            log("自动关闭 WinSCP 提示失败: %r" % (exc,))
+    return handled
+
+
 def _make_slot_script(index: int, delay: int) -> str:
     """为每个会话生成独立脚本副本，写入会话序号与延迟，避免并发抢同一个验证码。"""
     with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
@@ -2341,6 +2454,7 @@ def run_gui():
         logdir_var = tk.StringVar(value=cfg.get("log_dir", ""))
         keep_var = tk.BooleanVar(value=bool(cfg.get("tcp_keepalive", False)))
         fill_pwd_var = tk.BooleanVar(value=bool(cfg.get("ssh_fill_password", False)))
+        auto_rc_var = tk.BooleanVar(value=bool(cfg.get("winscp_auto_reconnect", True)))
         expected_var = tk.StringVar(value=cfg.get("expected_ip") or "")
         watch_var = tk.BooleanVar(value=bool(cfg.get("host_watch", True)))
 
@@ -2520,6 +2634,11 @@ def run_gui():
         ttk.Checkbutton(g3, text="启用 TCP Keepalive（降低空闲断连概率）",
                         variable=keep_var).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
+        ttk.Checkbutton(g3, text="自动处理 WinSCP 无响应",
+                        variable=auto_rc_var).grid(row=10, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(g3, text="检测到「主机超过 N 秒无通信」提示时自动点中止，把 80 秒等待压缩到 20 秒左右",
+                  foreground="#888").grid(row=11, column=1, columnspan=2, sticky="w")
+
         ttk.Label(g3, text="日志目录").grid(row=8, column=0, sticky="e", **pad)
         ttk.Entry(g3, textvariable=logdir_var).grid(row=8, column=1, sticky="ew", **pad)
         ttk.Button(g3, text="浏览", width=6, command=lambda: logdir_var.set(
@@ -2595,6 +2714,7 @@ def run_gui():
             except Exception:
                 cfg["asset_delay"] = 0
             cfg["tcp_keepalive"] = bool(keep_var.get())
+            cfg["winscp_auto_reconnect"] = bool(auto_rc_var.get())
             cfg["log_dir"] = logdir_var.get().strip()
             try:
                 save_config(cfg)
@@ -2803,7 +2923,28 @@ def run_gui():
         if root.winfo_exists():
             refresh_code()
             watch_tick()
+            auto_tick()
             root.after(1000, tick)
+
+    # 后台每 2 秒扫一次 WinSCP 的「无通信」对话框，出现就替用户点「中止」，
+    # 让 WinSCP 走自己的自动重连（比等它 60 秒后自行放弃快得多）。
+    auto_state = {"last": 0.0, "hits": 0}
+
+    def auto_tick():
+        if not cfg.get("winscp_auto_reconnect", True):
+            return
+        now = time.monotonic()
+        if now - auto_state["last"] < 2:
+            return
+        auto_state["last"] = now
+        try:
+            n = winscp_dismiss_stalled()
+        except Exception as exc:
+            log("自动重连检查失败: %r" % (exc,))
+            return
+        if n:
+            auto_state["hits"] += n
+            status_var.set("已自动中止卡住的 WinSCP 连接，正在重连…")
 
     tick()
 
@@ -2856,6 +2997,51 @@ def selftest():
     print("  期望 IP 列表拆分                 %s (%s)"
           % ("PASS" if got == want else "FAIL", got))
     ok_all = ok_all and got == want
+
+    print("== 网段判定自检 ==")
+    subnet_cases = [
+        ("10.11.32.244", "10.11.32.88", 24, True),
+        ("10.11.32.244", "10.11.33.88", 24, False),
+        ("10.15.128.170", "10.15.135.255", 21, True),
+        ("10.15.128.170", "10.15.136.1", 21, False),
+        ("28.0.0.56", "10.11.32.88", 24, False),
+    ]
+    for ip1, ip2, prefix, want_sn in subnet_cases:
+        got_sn = same_subnet(ip1, ip2, prefix)
+        print("  %-30s expect=%-5s got=%-5s %s"
+              % ("%s/%d vs %s" % (ip1, prefix, ip2), want_sn, got_sn,
+                 "PASS" if got_sn == want_sn else "FAIL"))
+        ok_all = ok_all and got_sn == want_sn
+
+    int_ok = (_ip_to_int("0.0.0.1") == 1 and _ip_to_int("255.255.255.255") == 0xFFFFFFFF
+              and _ip_to_int("10.11.32.244") == 0x0A0B20F4 and _ip_to_int("bad") is None)
+    print("  IP 转整数                       %s" % ("PASS" if int_ok else "FAIL"))
+    ok_all = ok_all and int_ok
+
+    print("== 本机网络探测（取不到不影响结果）==")
+    nets = local_networks()
+    if nets:
+        for ip, prefix, alias in nets[:3]:
+            print("  %s/%d  %s" % (ip, prefix, alias))
+    else:
+        print("  (未取到网卡信息)")
+    dns_list = local_dns_servers()
+    print("  DNS: %s" % ("、".join(dns_list) if dns_list else "(未取到)"))
+
+    print("== WinSCP 自动重连自检 ==")
+    hint_ok = len(WINSCP_DIALOG_HINTS) == 3 and "无通信" in WINSCP_DIALOG_HINTS
+    print("  匹配关键字 %s  %s"
+          % ("/".join(WINSCP_DIALOG_HINTS), "PASS" if hint_ok else "FAIL"))
+    ok_all = ok_all and hint_ok
+    abort_ok = any("中止" in t for t in WINSCP_ABORT_TEXTS)
+    print("  点击按钮   %s  %s"
+          % ("/".join(WINSCP_ABORT_TEXTS), "PASS" if abort_ok else "FAIL"))
+    ok_all = ok_all and abort_ok
+    # 重连阶段的提示不应匹配，否则会打断恢复流程
+    safe_text = "等待服务端应答时发生超时"
+    no_fp = not any(h.lower() in safe_text.lower() for h in WINSCP_DIALOG_HINTS)
+    print("  不误点重连提示                   %s" % ("PASS" if no_fp else "FAIL"))
+    ok_all = ok_all and no_fp
 
     print("== WinSCP 参数自检 ==")
     want_stable = {"Timeout": 15}
